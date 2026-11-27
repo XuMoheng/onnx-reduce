@@ -7,6 +7,7 @@ import selectors
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from typing import Protocol
@@ -67,7 +68,19 @@ class FailureCheckRunner:
     def run(self, model_path: str | os.PathLike[str]) -> FailureCheckResult:
         return self.observe(model_path).outcome
 
-    def observe(self, model_path: str | os.PathLike[str]) -> FailureCheckObservation:
+    def observe(
+        self,
+        model_path: str | os.PathLike[str],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> FailureCheckObservation:
+        if cancel_event is not None and cancel_event.is_set():
+            return FailureCheckObservation(
+                outcome=FailureCheckResult.INCONCLUSIVE,
+                returncode=None,
+                timed_out=False,
+                duration_seconds=0.0,
+            )
         started = time.monotonic()
         argv = (*self.failure_check_config.command, os.fspath(model_path))
         try:
@@ -83,9 +96,13 @@ class FailureCheckRunner:
                 f"cannot execute interestingness test {self.display_command!r}: {exc}"
             ) from exc
 
-        stdout, stderr, timed_out, truncated = self._collect_output(process, started)
+        stdout, stderr, timed_out, truncated, cancelled = self._collect_output(
+            process, started, cancel_event=cancel_event
+        )
 
-        if timed_out:
+        if cancelled:
+            outcome = FailureCheckResult.INCONCLUSIVE
+        elif timed_out:
             outcome = (
                 FailureCheckResult.INTERESTING
                 if self.failure_check_config.timeout_is_interesting
@@ -107,11 +124,15 @@ class FailureCheckRunner:
         self,
         process: subprocess.Popen[bytes],
         started: float,
-    ) -> tuple[str, str, bool, bool]:
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, str, bool, bool, bool]:
         """Drain both pipes without letting inherited descriptors block cleanup."""
         buffers = [bytearray(), bytearray()]
         truncated = False
         timed_out = False
+        cancelled = False
+        poll_interval = 0.02 if cancel_event is not None else 0.05
         with selectors.DefaultSelector() as selector:
 
             def drain(timeout: float) -> None:
@@ -131,22 +152,28 @@ class FailureCheckRunner:
                     selector.register(stream, selectors.EVENT_READ, index)
                 deadline = started + self.failure_check_config.timeout_seconds
                 while process.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
                         break
-                    drain(min(remaining, 0.05))
+                    drain(min(remaining, poll_interval))
             finally:
-                # Kill same-group descendants on normal exit and interruption too.
+                # Kill same-group descendants on normal exit, cancellation and interruption too.
                 _kill_process_group(process)
                 process.wait()
                 # A descendant may have called setsid() and kept the pipes open.
                 # Retain buffered output, but bound this final drain even if that
                 # descendant keeps writing. Missing signatures stay inconclusive.
-                drain_deadline = time.monotonic() + 0.1
                 try:
-                    while selector.get_map() and time.monotonic() < drain_deadline:
-                        drain(0.01)
+                    if cancelled:
+                        drain(0.0)
+                    else:
+                        drain_deadline = time.monotonic() + 0.1
+                        while selector.get_map() and time.monotonic() < drain_deadline:
+                            drain(0.01)
                     truncated |= bool(selector.get_map())
                 finally:
                     process.stdout.close()
@@ -156,6 +183,7 @@ class FailureCheckRunner:
             buffers[1].decode("utf-8", errors="replace"),
             timed_out,
             truncated,
+            cancelled,
         )
 
 

@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from onnx_reduce.edits import Candidate, DeleteNodes
+from onnx_reduce.edits import Candidate, DeleteNodes, ExtractNodes
 from onnx_reduce.passes.delete_nodes import _granularities
 from onnx_reduce.performance import measured
 from onnx_reduce.types import NodeSearchModel, RegionSearchModel
@@ -22,6 +22,10 @@ class NodeRegion:
         indices = {live[node_id] for node_id in self.ids if node_id in live}
         if not indices:
             return None
+        if direction == "extract":
+            if len(indices) >= len(model.node_ids) or not hasattr(model, "candidate_snapshot"):
+                return None
+            return Candidate((ExtractNodes(tuple(sorted(indices))),), base_digest=digest)
         if direction == "keep":
             indices = set(range(len(model.node_ids))) - indices
         if not indices:
@@ -161,10 +165,16 @@ def graph_regions(model: NodeSearchModel, *, minimum_size: int = 1) -> tuple[Reg
     return tuple(result)
 
 
-def region_choices(model, regions: tuple[Region, ...]) -> Iterator[tuple[Candidate, str, Region]]:
+def region_choices(
+    model,
+    regions: tuple[Region, ...],
+    *,
+    include_extract: bool = False,
+) -> Iterator[tuple[Candidate, str, Region]]:
     digest = model.canonical_hash()
+    directions = ("delete", "keep", "extract") if include_extract else ("delete", "keep")
     for region in regions:
-        for direction in ("delete", "keep"):
+        for direction in directions:
             candidate = NodeRegion(region.node_ids).candidate(model, direction, digest)
             if candidate is not None:
                 yield candidate, direction, region

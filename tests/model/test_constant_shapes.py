@@ -164,3 +164,63 @@ def test_reshape_uses_the_same_constant_boundary_rule():
     np.testing.assert_array_equal(
         numpy_helper.to_array(fragment.to_proto().graph.initializer[0]), [2, 3]
     )
+
+
+def test_extended_shape_ops_shape_gather_concat_unsqueeze_and_tile():
+    proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Shape", ["x"], ["s"]),
+                helper.make_node("Gather", ["s", "idx0"], ["d0"], axis=0),
+                helper.make_node("Unsqueeze", ["d0", "axes0"], ["d0_1d"]),
+                helper.make_node("Concat", ["d0_1d", "two"], ["reps"], axis=0),
+                helper.make_node("Tile", ["x", "reps"], ["y"]),
+            ],
+            "tile_shape",
+            [tensor_value("x", shape=[2, 3])],
+            [tensor_value("y", shape=[4, 6])],
+            initializer=[
+                helper.make_tensor("idx0", TensorProto.INT64, [], [0]),
+                helper.make_tensor("axes0", TensorProto.INT64, [1], [0]),
+                helper.make_tensor("two", TensorProto.INT64, [1], [2]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    fragment = OnnxModel.from_proto(proto).apply_candidate(
+        Candidate((ExtractNodes((4,), materialize_shapes=True),))
+    )
+    assert fragment.op_types == ("Tile",)
+    assert fragment.input_names == ("x",)
+    assert fragment.validate().valid
+    np.testing.assert_array_equal(
+        numpy_helper.to_array(fragment.to_proto().graph.initializer[0]), [2, 2]
+    )
+
+
+def test_oversized_range_is_declined_before_allocation(monkeypatch):
+    from onnx.reference import ReferenceEvaluator
+
+    proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Range", ["start", "limit", "delta"], ["r"]),
+                helper.make_node("Reshape", ["x", "r"], ["y"]),
+            ],
+            "huge_range",
+            [tensor_value("x", shape=[4])],
+            [tensor_value("y", shape=[4])],
+            initializer=[
+                helper.make_tensor("start", TensorProto.INT64, [], [0]),
+                helper.make_tensor("limit", TensorProto.INT64, [], [10**9]),
+                helper.make_tensor("delta", TensorProto.INT64, [], [1]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("oversized Range must not execute")
+
+    monkeypatch.setattr(ReferenceEvaluator, "run", unexpected)
+    assert constant_shapes(OnnxModel.from_proto(proto), ["r"]) == {}

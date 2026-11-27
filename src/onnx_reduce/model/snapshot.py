@@ -20,6 +20,8 @@ def _derived_names(model_type):
 
 
 def invalidate_derived(model):
+    if getattr(model, "_ir_model", None) is not None:
+        model._proto_snapshot = None
     for name in _derived_names(type(model)):
         model.__dict__.pop(name, None)
 

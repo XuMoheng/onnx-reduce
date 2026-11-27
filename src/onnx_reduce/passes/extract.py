@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from itertools import islice, zip_longest
 
 from onnx_reduce.edits import Candidate, ExtractNodes
+from onnx_reduce.model.operations.extraction import _shape_input_names
 from onnx_reduce.passes.delete_nodes import _granularities
 from onnx_reduce.passes.groups import is_coarse
 
@@ -27,8 +28,8 @@ class ExtractNodesPass:
             key=lambda items: (
                 len(items),
                 not (
-                    nodes[items[0]].domain == ""
-                    and nodes[items[0]].op_type in {"Expand", "Reshape"}
+                    nodes[items[0]].domain in {"", "ai.onnx"}
+                    and nodes[items[0]].op_type in {"Expand", "Reshape", "Tile", "Slice"}
                 ),
                 items[0],
             ),
@@ -63,14 +64,12 @@ class ExtractNodesPass:
         for group, priority in self._groups(graph.node):
             selected = set(group)
             materialize = any(
-                node.domain == ""
-                and node.op_type in {"Expand", "Reshape"}
-                and len(node.input) > 1
-                and node.input[1] not in weights
-                and node.input[1] in producers
-                and producers[node.input[1]] not in selected
-                and graph.node[producers[node.input[1]]].op_type != "Constant"
+                name not in weights
+                and name in producers
+                and producers[name] not in selected
+                and graph.node[producers[name]].op_type != "Constant"
                 for node in (graph.node[i] for i in group)
+                for name in _shape_input_names(node)
             )
             if materialize:
                 yield Candidate((ExtractNodes(group, materialize_shapes=True),))

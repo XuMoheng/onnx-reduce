@@ -36,6 +36,7 @@ class ExecutionConfig:
     cache_enabled: bool = True
     collect_performance: bool = False
     check_workers: int = 1
+    cleanup_rejected_candidates: bool = False
 
     def __post_init__(self):
         if self.objective not in {"nodes", "bytes", "tensors"}:

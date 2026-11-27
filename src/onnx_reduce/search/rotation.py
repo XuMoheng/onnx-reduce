@@ -10,6 +10,7 @@ class PassRotation:
         self.turn_budget = None
         self.pass_history = {}
         self.pass_failures = {}
+        self.pass_total_rejections = {}
         self.pass_states = {}
 
     def quantum(self, index, quantum):
@@ -17,6 +18,14 @@ class PassRotation:
         # Deterministic success feedback, never wall-clock timings. Every pass
         # retains an eight-attempt turn; productive passes get at most sixteen.
         return quantum * (2 if len(history) >= 8 and sum(history) * 4 >= len(history) else 1)
+
+    def _is_plateau(self, key, limit) -> bool:
+        if limit == 0:
+            return True
+        return (
+            self.pass_failures.get(key, 0) >= limit
+            or self.pass_total_rejections.get(key, 0) >= limit * 8
+        )
 
     def observe(self, attempt, feedback, pass_count, quantum):
         if attempt.stage == "cleanup":
@@ -26,20 +35,30 @@ class PassRotation:
             self.turn_budget = None
         if self.turn_budget is None:
             self.turn_budget = self.quantum(attempt.pass_index, quantum)
-        self.pass_history.setdefault(attempt.pass_index, deque(maxlen=16)).append(
-            feedback.status == "accepted"
-        )
+        is_effective = feedback.cache_source is None and feedback.status in {
+            "accepted",
+            "not_interesting",
+            "inconclusive",
+        }
+        if is_effective:
+            self.pass_history.setdefault(attempt.pass_index, deque(maxlen=16)).append(
+                feedback.status == "accepted"
+            )
         self.turn_pass = attempt.pass_index
         self.turn_used += 1
         if self.turn_used >= self.turn_budget:
             self.turn_pass = (attempt.pass_index + 1) % max(1, pass_count)
             self.turn_used = 0
             self.turn_budget = None
-        key = (attempt.stage, attempt.pass_index)
-        self.pass_failures[key] = self.pass_failures.get(key, 0) + 1
+        if feedback.status != "accepted":
+            key = (attempt.stage, attempt.pass_index)
+            self.pass_total_rejections[key] = self.pass_total_rejections.get(key, 0) + 1
+            if is_effective:
+                self.pass_failures[key] = self.pass_failures.get(key, 0) + 1
 
     def accepted(self):
         self.pass_failures.clear()
+        self.pass_total_rejections.clear()
         self.pass_states.clear()
 
     def candidates(self, model, stage, *, passes, generate, quantum, limit):
@@ -52,7 +71,7 @@ class PassRotation:
         while queue:
             index, stream = queue.popleft()
             key = (stage, index)
-            if self.pass_failures.get(key, 0) >= limit:
+            if self._is_plateau(key, limit):
                 self.pass_states[f"{stage}/{passes[index].name}"] = "plateau"
                 continue
             state_key = f"{stage}/{passes[index].name}"
@@ -61,7 +80,7 @@ class PassRotation:
             if index == self.turn_pass and stage != "cleanup":
                 turn_quantum = max(1, (self.turn_budget or turn_quantum) - self.turn_used)
             for _ in range(turn_quantum):
-                if self.pass_failures.get(key, 0) >= limit:
+                if self._is_plateau(key, limit):
                     break
                 attempt = next(stream, None)
                 if attempt is None:
@@ -77,5 +96,5 @@ class PassRotation:
             else:
                 queue.append((index, stream))
                 continue
-            if self.pass_failures.get(key, 0) >= limit:
+            if self._is_plateau(key, limit):
                 self.pass_states[state_key] = "plateau"

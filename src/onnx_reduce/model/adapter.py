@@ -294,8 +294,12 @@ class OnnxModel:
         values = self._infer_value_types(ir.Value(name=name) for name in names)
         return {name: ir.serde.serialize_value(value) for name, value in values.items()}
 
-    def cost(self) -> ModelCost:
+    @cached_property
+    def _cost(self) -> ModelCost:
         return validation.cost(self)
+
+    def cost(self) -> ModelCost:
+        return self._cost
 
     def validate(self, mode: str = "strict", *, use_cache: bool = True) -> ValidationResult:
         return validation.validate(self, mode, use_cache=use_cache)

@@ -52,7 +52,6 @@ class StagedScheduler:
         ):
             raise ValueError("cursor node editing requires node_ids and id_to_index on the model")
         self._fine_cursors = {}
-        self._coarse_start = 0
         self._region_anchor = None
         self._direction_stats = {"delete": [0, 0], "keep": [0, 0]}
         self._current_model = model
@@ -169,7 +168,7 @@ class StagedScheduler:
                     regions = tuple(
                         sorted(regions, key=lambda r: self._region_anchor not in r.node_ids)
                     )
-                choices = region_choices(model, regions)
+                choices = region_choices(model, regions, include_extract=True)
                 if self.direction_order == "adaptive":
                     from onnx_reduce.search.regions import NodeRegion
 
@@ -179,7 +178,7 @@ class StagedScheduler:
                         if (keep[0] + 1) * (delete[1] + 1) > (delete[0] + 1) * (keep[1] + 1)
                         else "delete"
                     )
-                    directions = (preferred, "delete" if preferred == "keep" else "keep")
+                    directions = (preferred, "delete" if preferred == "keep" else "keep", "extract")
                     choices = (
                         (candidate, direction, region)
                         for region in regions
@@ -297,8 +296,6 @@ class StagedScheduler:
         self._rotation.accepted()
         for cursor in self._fine_cursors.values():
             cursor.accepted()
-        if attempt.stage == "coarse" and self._state.passes:
-            self._coarse_start = (attempt.pass_index + 1) % len(self._state.passes)
         affected_ids = attempt.region_ids
         if not affected_ids and isinstance(self._current_model, NodeSearchModel):
             affected_ids = tuple(

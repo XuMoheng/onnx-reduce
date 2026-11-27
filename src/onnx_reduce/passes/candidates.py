@@ -2,8 +2,6 @@
 
 from dataclasses import replace
 
-import onnx
-
 from onnx_reduce.edits import (
     BypassNode,
     Candidate,
@@ -14,7 +12,7 @@ from onnx_reduce.edits import (
 )
 from onnx_reduce.model.operations.graphs import walk_graphs
 from onnx_reduce.model.operations.local_tensors import plan
-from onnx_reduce.model.operations.rewrites import optional_attributes
+from onnx_reduce.model.operations.rewrites import function_keys, opset_versions, optional_attributes
 from onnx_reduce.model.operations.tensors import tensors
 from onnx_reduce.passes.groups import deletion_groups
 
@@ -40,28 +38,35 @@ def rewrite_candidates(model, kind):
         yield from node_candidates(proto, kind)
 
 
-def node_candidates(proto, kind):
-    for index, node in enumerate(proto.graph.node):
+def _node_candidates_for_graph(proto, graph, kind, *, versions=None, functions=None):
+    for index, node in enumerate(graph.node):
         if kind == "bypass" and len(node.output) == 1 and node.output[0]:
             for input_index, name in enumerate(node.input):
                 if name and name != node.output[0]:
                     yield Candidate((BypassNode(index, input_index),))
         elif kind == "attributes":
-            for name in optional_attributes(proto, node):
+            for name in optional_attributes(proto, node, versions=versions, functions=functions):
                 yield Candidate((DropNodeAttribute(index, name),))
 
 
+def node_candidates(proto, kind):
+    versions = opset_versions(proto) if kind == "attributes" else None
+    functions = function_keys(proto) if kind == "attributes" else None
+    yield from _node_candidates_for_graph(
+        proto, proto.graph, kind, versions=versions, functions=functions
+    )
+
+
 def subgraph_candidates(proto):
+    versions = opset_versions(proto)
+    functions = function_keys(proto)
     for path, graph in walk_graphs(proto):
         if not path:
             continue
-        # Reuse the main-graph candidate rules with this graph's local indices.
-        view = onnx.ModelProto()
-        view.graph.CopyFrom(graph)
-        view.opset_import.extend(proto.opset_import)
-        view.functions.extend(proto.functions)
         for kind in ("bypass", "attributes"):
-            for candidate in node_candidates(view, kind):
+            for candidate in _node_candidates_for_graph(
+                proto, graph, kind, versions=versions, functions=functions
+            ):
                 yield Candidate(tuple(replace(e, graph_path=path) for e in candidate.edits))
         for indices in deletion_groups(tuple(range(len(graph.node)))):
             yield Candidate((DeleteSubgraphNodes(path, indices),))

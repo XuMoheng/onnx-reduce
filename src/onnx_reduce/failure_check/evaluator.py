@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -40,6 +42,11 @@ class PendingCheck:
     digest: str
     metadata: dict | None
     observation: Future[tuple[FailureCheckObservation, float]]
+    cancel_event: threading.Event | None = None
+
+    def cancel(self) -> None:
+        if self.cancel_event is not None:
+            self.cancel_event.set()
 
 
 class TargetMatcher:
@@ -99,6 +106,16 @@ class Evaluator:
         self._in_flight: set[str] = set()
         self.calls = 0
         self.cache_hits = 0
+        observe = getattr(self.failure_check_runner, "observe", None)
+        self._observe_accepts_cancel = False
+        if observe is not None:
+            try:
+                params = inspect.signature(observe).parameters
+            except (TypeError, ValueError):
+                params = {}
+            self._observe_accepts_cancel = "cancel_event" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
 
     def evaluate(
         self,
@@ -136,8 +153,14 @@ class Evaluator:
             prepare()
         self.calls += 1
         if pool is not None:
+            cancel_event = threading.Event()
             pending = PendingCheck(
-                self.calls, path, digest, metadata, pool.submit(self._observe, path)
+                self.calls,
+                path,
+                digest,
+                metadata,
+                pool.submit(self._observe, path, cancel_event),
+                cancel_event=cancel_event,
             )
             if self.cache_enabled:
                 self._in_flight.add(digest)
@@ -147,14 +170,20 @@ class Evaluator:
             self.calls, path, digest, metadata, observation, elapsed, initial=initial
         )
 
-    def _observe(self, path):
+    def _observe(self, path, cancel_event: threading.Event | None = None):
         started = time.perf_counter()
         observe = getattr(self.failure_check_runner, "observe", None)
-        observation = (
-            observe(path)
-            if observe is not None
-            else FailureCheckObservation(self.failure_check_runner.run(path))
-        )
+        if observe is not None:
+            if self._observe_accepts_cancel:
+                observation = observe(path, cancel_event=cancel_event)
+            elif cancel_event is not None and cancel_event.is_set():
+                observation = FailureCheckObservation(FailureCheckResult.INCONCLUSIVE)
+            else:
+                observation = observe(path)
+        elif cancel_event is not None and cancel_event.is_set():
+            observation = FailureCheckObservation(FailureCheckResult.INCONCLUSIVE)
+        else:
+            observation = FailureCheckObservation(self.failure_check_runner.run(path))
         return observation, time.perf_counter() - started
 
     def finish_pending(

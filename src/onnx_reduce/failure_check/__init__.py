@@ -8,6 +8,7 @@ from onnx_reduce.failure_check.runner import (
     FailureCheckRunnable,
     FailureCheckRunner,
 )
+from onnx_reduce.failure_check.worker import PersistentWorkerRunner
 
 __all__ = [
     "Evaluator",
@@ -17,5 +18,6 @@ __all__ = [
     "FailureCheckResult",
     "FailureCheckRunnable",
     "FailureCheckRunner",
+    "PersistentWorkerRunner",
     "TargetMatcher",
 ]

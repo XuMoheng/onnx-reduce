@@ -15,7 +15,36 @@ _MAX_ELEMENTS = 1024
 _MAX_NODES = 128
 _MAX_DEPTH = 64
 _TYPES = {onnx.TensorProto.INT32, onnx.TensorProto.INT64, onnx.TensorProto.BOOL}
-_OPS = {"Identity", "Add", "Sub", "Mul", "Equal", "Where", "ConstantOfShape"}
+_OPS = {
+    "Identity",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Equal",
+    "Where",
+    "ConstantOfShape",
+    "Concat",
+    "Gather",
+    "Slice",
+    "Unsqueeze",
+    "Squeeze",
+    "Cast",
+    "Range",
+    "Shape",
+}
+
+
+def _static_shape(info) -> np.ndarray | None:
+    if info is None or not info.type.HasField("tensor_type"):
+        return None
+    tensor = info.type.tensor_type
+    if not tensor.HasField("shape"):
+        return None
+    dims = tensor.shape.dim
+    if len(dims) > _MAX_ELEMENTS or any(not d.HasField("dim_value") for d in dims):
+        return None
+    return np.array([d.dim_value for d in dims], dtype=np.int64)
 
 
 def constant_shapes(model, names):
@@ -60,41 +89,73 @@ def constant_shapes(model, names):
                     return None
                 node = graph.node[link.producer]
                 if (
-                    node.domain != ""
+                    node.domain not in {"", "ai.onnx"}
                     or node.op_type not in _OPS
                     or (node.domain, node.op_type) in functions
                     or len(node.output) != 1
                 ):
                     return None
-                values = [evaluate(value, active | {name}) for value in node.input]
-                if not values or any(value is None for value in values):
-                    return None
-                if node.op_type == "ConstantOfShape":
-                    shape = values[0]
+                if node.op_type == "Shape":
+                    if len(node.input) != 1 or not node.input[0]:
+                        return None
+                    shape_vec = _static_shape(view.infos.get(node.input[0]))
+                    if shape_vec is None:
+                        return None
+                    attrs = {
+                        a.name: a.i for a in node.attribute if a.type == onnx.AttributeProto.INT
+                    }
+                    start = attrs.get("start")
+                    end = attrs.get("end")
+                    result = shape_vec[slice(start, end)]
+                else:
+                    values = [evaluate(value, active | {name}) for value in node.input if value]
                     if (
-                        shape.dtype != np.int64
-                        or shape.ndim != 1
-                        or shape.size > 1
-                        or any(d < 0 or d > _MAX_ELEMENTS for d in shape)
+                        len(values) != len([v for v in node.input if v])
+                        or not values
+                        or any(value is None for value in values)
                     ):
                         return None
-                    for attr in node.attribute:
-                        if attr.name == "value" and small_tensor(attr.t) is None:
+                    if node.op_type == "ConstantOfShape":
+                        shape = values[0]
+                        if (
+                            shape.dtype != np.int64
+                            or shape.ndim != 1
+                            or shape.size > 1
+                            or any(d < 0 or d > _MAX_ELEMENTS for d in shape)
+                        ):
                             return None
-                # A one-node GraphProto preserves the source opset (NodeProto
-                # evaluation alone uses the latest opset in ONNX's evaluator).
-                from onnx.reference import ReferenceEvaluator
+                        for attr in node.attribute:
+                            if attr.name == "value" and small_tensor(attr.t) is None:
+                                return None
+                    elif node.op_type == "Concat":
+                        if sum(v.size for v in values) > _MAX_ELEMENTS:
+                            return None
+                    elif node.op_type == "Range":
+                        if len(values) != 3 or any(
+                            v.ndim != 0 or v.dtype.kind not in "i" for v in values
+                        ):
+                            return None
+                        start_v, limit_v, delta_v = (int(v.item()) for v in values)
+                        if delta_v == 0:
+                            return None
+                        count = max(0, math.ceil((limit_v - start_v) / delta_v))
+                        if count > _MAX_ELEMENTS:
+                            return None
+                    # A one-node GraphProto preserves the source opset (NodeProto
+                    # evaluation alone uses the latest opset in ONNX's evaluator).
+                    from onnx.reference import ReferenceEvaluator
 
-                fragment = onnx.helper.make_graph(
-                    [node],
-                    "constant-shape",
-                    [],
-                    [onnx.helper.make_empty_tensor_value_info(name)],
-                )
-                result = ReferenceEvaluator(
-                    fragment,
-                    opsets={item.domain: item.version for item in model._snapshot.opset_import},
-                ).run(None, dict(zip(node.input, values, strict=True)))[0]
+                    non_empty_inputs = [v for v in node.input if v]
+                    fragment = onnx.helper.make_graph(
+                        [node],
+                        "constant-shape",
+                        [],
+                        [onnx.helper.make_empty_tensor_value_info(name)],
+                    )
+                    result = ReferenceEvaluator(
+                        fragment,
+                        opsets={item.domain: item.version for item in model._snapshot.opset_import},
+                    ).run(None, dict(zip(non_empty_inputs, values, strict=True)))[0]
             if (
                 isinstance(result, np.ndarray)
                 and result.dtype.kind in "ib"

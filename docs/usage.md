@@ -130,7 +130,9 @@ uv run --locked onnx-reduce cases/original.onnx \
 | `--report PATH` | 不额外导出；指定后复制一份 JSON 报告到此处 |
 | `--timeout SECONDS` | `60`；单次判定超时，必须为有限正数 |
 | `--max-candidate-check-calls N` | 不设上限；非负整数，`0` 跳过候选搜索 |
-| `--check-workers N` | `1`；在可并行扫描阶段最多同时运行 N 个候选判定 |
+| `--check-workers N` | `1`；在可并行扫描阶段最多同时运行 N 个候选判定（滑动窗口调度，接受后立即取消过期在途子进程） |
+| `--persistent-worker` | 默认关闭；以常驻 JSON-lines worker 进程模式运行 `--test`，分摊重后端启动开销 |
+| `--cleanup-rejected-candidates` | 默认关闭；判定结束后删除未接受/被丢弃候选的 `.onnx` 文件，保留日志与 checkpoint 以节省磁盘空间 |
 | `--time-budget-seconds N` | 不设上限；软墙钟预算，必须为有限正数 |
 | `--scheduler legacy\|stateful\|staged` | `legacy`；另提供有状态调度与分阶段搜索两种实验策略 |
 | `--goal fast\|complete` | 仅 staged；默认 complete，fast 省略固定点扫描 |
@@ -164,14 +166,24 @@ uv run --locked onnx-reduce cases/original.onnx \
 创建独立临时目录。固定文件名、共享可变状态以及同一设备上的资源争用可能影响判定结果。
 增大并发数时可对照串行的故障签名、超时率和最终复检，并以实际耗时选择并发数。
 
-候选仍按调度顺序提交。接受编辑后，提前启动的旧版本判定会收尾，并记入总调用数和调用预算。
+候选仍按调度顺序提交，引擎使用滑动窗口持续维持最多 N 个在途判定。接受编辑后，引擎会立即向过期旧版本的在途判定发送取消信号并终止其进程组，随后收尾记录并计入总调用数和调用预算。
 `optimizations.discarded_check_calls` 统计这些调用，`evaluations.jsonl` 将其标记为
 `discarded`。并发时 `performance.stages.external_check.inclusive_seconds` 是各次判定耗时之和，
 墙钟用时看 `duration_seconds`。
 
+### 常驻 Worker 与磁盘清理
+
+如果后端启动或加载动态库耗时较长，可编写一个按行读写 JSON 的常驻判定脚本并传入 `--persistent-worker`：
+
+- 工具向脚本 `stdin` 发送一行请求：`{"model": "/abs/path/to/model.onnx"}\n`
+- 脚本向 `stdout` 返回一行响应：`{"returncode": 1, "stdout": "...", "stderr": "..."}\n`
+
+每个并发 worker 线程独占一个独立进程组的常驻进程；发生超时、取消、崩溃或非法响应时，工具会终止该 worker 进程组并在下次判定时自动拉起新进程。
+处理大权重模型或磁盘配额受限时，可附加 `--cleanup-rejected-candidates`，在判定完成后自动清理未接受/被丢弃候选的 `.onnx` 文件（`checkpoint/`、最终输出与 `evaluations.jsonl` 等证据不受影响）。
+
 ### 选择搜索调度
 
-默认 `legacy` 按 `drop_outputs → remove_unused → delete_nodes` 搜索，接受编辑后从首个 pass
+默认 `legacy` 按 [内置 pass 顺序](architecture.md#内置-pass)（片段压缩与探测、输出与无用资源清理、张量缩维、节点删除、旁路、属性简化、子图缩减、有界组合与完整提取）搜索，接受编辑后从首个 pass
 重启。`--scheduler stateful` 会延续有效阶段、分区尺度和位置，节点搜索同时尝试删除区域
 和仅保留区域；阶段最多连续尝试 8 个候选后轮转。两种策略使用相同的接受条件和缓存。
 
@@ -241,7 +253,7 @@ echo $?
 
 ## 适用范围
 
-当前用于不依赖具体输入数据的编译错误、崩溃和挂起。编辑仅作用于主图，可能将中间值
+当前用于不依赖具体输入数据的编译错误、崩溃和挂起。编辑作用于主图及递归属性子图，可能将中间值
 提升为新图输入，保留故障不代表计算语义等价。暂不缩减输入数据或比较数值差异；
 模型规模、平台、缓存和子图边界见[当前边界](architecture.md#当前边界)。
 

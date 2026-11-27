@@ -311,3 +311,48 @@ def test_many_independent_branches_cannot_exhaust_the_candidate_budget():
         reduced = model.apply_candidate(candidate)
         assert reduced.op_types == ("Reshape", "ReduceSum")
         assert reduced.validate().valid
+
+
+def test_compact_fragments_handles_unrelated_control_flow_and_deep_bypass_truncation():
+    # Add an unrelated If node into branched_model; main-graph compaction still works.
+    proto = branched_model().to_proto()
+    branch = h.make_graph(
+        [h.make_node("Identity", ["x"], ["branch_out"])],
+        "branch",
+        [],
+        [h.make_tensor_value_info("branch_out", T.FLOAT, [1, 3, 2, 5])],
+    )
+    proto.graph.input.append(h.make_tensor_value_info("cond", T.BOOL, []))
+    proto.graph.node.append(
+        h.make_node("If", ["cond"], ["if_out"], then_branch=branch, else_branch=branch)
+    )
+    proto.graph.output.append(h.make_tensor_value_info("if_out", T.FLOAT, [1, 3, 2, 5]))
+    model = OnnxModel.from_proto(proto)
+    candidates = list(CompactFragmentsPass().generate(model))
+    assert candidates
+    reduced = model.apply_candidate(candidates[0])
+    assert reduced.op_types == ("Transpose", "MatMul", "Reshape", "ReduceSum")
+    assert reduced.validate().valid
+
+    # Deep chain with > max_bypasses compatible nodes produces a truncated valid fragment
+    # instead of discarding the anchor completely.
+    nodes = [h.make_node("Neg", ["x"], ["v0"])]
+    for i in range(1, 12):
+        nodes.append(h.make_node("Neg", [f"v{i - 1}"], [f"v{i}"]))
+    nodes.append(h.make_node("ReduceSum", ["v11"], ["y"], axes=[1], keepdims=0))
+    deep_proto = h.make_model(
+        h.make_graph(
+            nodes,
+            "deep_bypass",
+            [h.make_tensor_value_info("x", T.FLOAT, [2, 3])],
+            [h.make_tensor_value_info("y", T.FLOAT, [2])],
+        ),
+        opset_imports=[h.make_opsetid("", 12)],
+    )
+    deep_model = OnnxModel.from_proto(onnx.shape_inference.infer_shapes(deep_proto))
+    deep_candidates = list(CompactFragmentsPass().generate(deep_model))
+    assert deep_candidates
+    compacted = deep_model.apply_candidate(deep_candidates[0])
+    assert compacted.validate().valid
+    assert compacted.node_count < deep_model.node_count
+    assert compacted.node_count == 2  # boundary Neg + anchor ReduceSum

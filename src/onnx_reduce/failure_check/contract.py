@@ -29,6 +29,7 @@ class FailureCheckConfig:
     crash_is_interesting: bool = True
     timeout_is_interesting: bool = False
     inconclusive_exit_codes: frozenset[int] = field(default_factory=lambda: frozenset({125}))
+    persistent_worker: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.command, str):
@@ -60,6 +61,7 @@ def make_failure_check_config(
     crash_is_interesting: bool,
     timeout_is_interesting: bool,
     inconclusive_exit_codes: Iterable[int] = (125,),
+    persistent_worker: bool = False,
 ) -> FailureCheckConfig:
     """Build a failure check configuration from command arguments."""
 
@@ -73,6 +75,7 @@ def make_failure_check_config(
         crash_is_interesting=crash_is_interesting,
         timeout_is_interesting=timeout_is_interesting,
         inconclusive_exit_codes=frozenset(inconclusive_exit_codes),
+        persistent_worker=persistent_worker,
     )
 
 

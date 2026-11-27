@@ -57,7 +57,8 @@ src/onnx_reduce/
 │   └── groups.py        # 资源分组规则
 ├── failure_check/
 │   ├── contract.py      # 判定配置、退出码与三态结果
-│   ├── runner.py        # 进程执行、超时清理与原始观察
+│   ├── runner.py        # 进程执行、超时/取消清理与原始观察
+│   ├── worker.py        # 可选常驻 JSON-lines worker 进程池与故障自动拉起
 │   └── evaluator.py     # 故障身份匹配、内容缓存与判定证据
 ├── performance.py       # 可选的运行内计时、规模和资源统计
 ├── preparation.py       # 有容量边界的元数据缓存；不携带编辑策略
@@ -163,15 +164,15 @@ engine 把反馈交回 scheduler，并在接受后切换当前模型、保存 ch
 `ExtractNodes` 因此明确表达另一种候选：保留指定主图节点，暴露仍向区域外使用或终端的输出，
 用外部依赖组成新的图输入，并保留实际需要的 initializer、稀疏资源及外层捕获。
 被裁掉的标准 Constant 若持有 TensorProto 值，可将该数据转为同名 initializer。
-对 Expand / Reshape 的计算型 shape 边界，还增加 `materialize_shapes` 提取变体：
-在源图中按原 opset 求值小规模、完全由常量组成的整数表达式，将结果转为同名 initializer，
-再对候选推导 shape。普通提取候选仍会枚举；同等稀有的家族优先探测 shape 消费者，
+对 Expand / Reshape / Tile / Slice / ConstantOfShape 的计算型 shape 边界，还增加 `materialize_shapes` 提取变体：
+在源图中按原 opset 求值小规模、完全由常量（或静态已知 shape 的 `Shape` 算子）组成的整数表达式，将结果转为同名 initializer，
+再对候选推导 shape。普通提取候选仍会枚举；同等稀有的家族优先探测数据流 shape 消费者，
 避免粗分区被接受后重置枚举，使这类候选迟迟得不到机会。
-求值仅支持 Identity、Add、Sub、Mul、Equal、Where、ConstantOfShape，
+求值支持 Identity、Add、Sub、Mul、Div、Equal、Where、ConstantOfShape、Concat、Gather、Slice、Unsqueeze、Squeeze、Cast、Range、Shape，
 常量必须为标量或一维的 int32 / int64 / bool；每个值最多 1024 个元素，
 每次提取最多访问 128 个值，依赖深度最多 64。
 不执行自定义算子、本地函数或依赖图输入的表达式（包括带 initializer 默认值的图输入），
-不分配超过限制的 ConstantOfShape 结果。不支持或求值失败时拒绝该变体，继续普通候选。
+不分配超过限制的 ConstantOfShape 或 Range 结果。不支持或求值失败时拒绝该变体，继续普通候选。
 这不读取实际运行数据，也不合成任意 shape；候选仍须复现同一故障才能接受。
 构造验证见[计算型 shape 边界](performance/dynamic-expand.md)。
 
@@ -362,7 +363,7 @@ checkpoint 仅复用本次运行已发布的私有产物，复用前核验实际
 
 ## 协调缩减与有界组合搜索
 
-张量 pass 先尝试边界上的局部算子约束：二维 MatMul/Gemm 协调收缩维度（含 transA/transB），
+张量 pass 先尝试边界上的局部算子约束：2D/高维 batched MatMul 与 2D Gemm 协调收缩维度（含 transA/transB），
 Conv 协调输入通道或终端输出通道、权重、偏置并保留 group 整除约束，终端 Reshape 协调
 输入首维与正整数 shape 向量的元素数。源必须是图输入或 dense initializer，无法解析的中间生产者、
 符号维度、复杂广播和带 0/-1 的 Reshape 暂不生成局部候选，最终合法性仍由 checker 验证。

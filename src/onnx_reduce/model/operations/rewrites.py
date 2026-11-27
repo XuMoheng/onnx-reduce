@@ -11,18 +11,30 @@ from onnx_reduce.model.operations.graphs import graph_at
 from onnx_reduce.types import EditApplicationError
 
 
-def optional_attributes(proto, node):
+def opset_versions(proto) -> dict[str, int]:
+    return {
+        ("" if item.domain == "ai.onnx" else item.domain): item.version
+        for item in proto.opset_import
+    }
+
+
+def function_keys(proto) -> set[tuple[str, str]]:
+    return {(f.domain, f.name) for f in proto.functions}
+
+
+def optional_attributes(proto, node, *, versions=None, functions=None):
     # Do not guess the contract of custom/local functions or unknown opsets.
     domain = "" if node.domain == "ai.onnx" else node.domain
     if domain not in {"", "ai.onnx.ml", "ai.onnx.training"}:
         return ()
-    versions = {
-        ("" if item.domain == "ai.onnx" else item.domain): item.version
-        for item in proto.opset_import
-    }
+    if versions is None:
+        versions = opset_versions(proto)
     if domain not in versions:
         return ()
-    if any(f.domain == node.domain and f.name == node.op_type for f in proto.functions):
+    if functions is None:
+        if any(f.domain == node.domain and f.name == node.op_type for f in proto.functions):
+            return ()
+    elif (node.domain, node.op_type) in functions:
         return ()
     try:
         schema = onnx.defs.get_schema(node.op_type, versions[domain], domain)

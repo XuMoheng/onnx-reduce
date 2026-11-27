@@ -19,6 +19,7 @@ from onnx_reduce.config import (
 )
 from onnx_reduce.failure_check.contract import make_failure_check_config
 from onnx_reduce.failure_check.runner import FailureCheckError, FailureCheckRunner
+from onnx_reduce.failure_check.worker import PersistentWorkerRunner
 from onnx_reduce.model import OnnxModel
 from onnx_reduce.runtime.engine import ReductionEngine, ReductionError
 from onnx_reduce.storage import write_json
@@ -76,6 +77,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="parallel candidate checks in feedback-independent scans (default: 1)",
+    )
+    parser.add_argument(
+        "--persistent-worker",
+        action="store_true",
+        help=(
+            "run --test as a persistent JSON-lines worker process "
+            '({"model": path} -> {"returncode": int, "stdout": str, "stderr": str})'
+        ),
+    )
+    parser.add_argument(
+        "--cleanup-rejected-candidates",
+        action="store_true",
+        help="delete rejected/discarded candidate model files after evaluation to save disk space",
     )
     parser.add_argument(
         "--time-budget-seconds",
@@ -201,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time_budget_seconds=args.time_budget_seconds,
                 cache_enabled=not args.no_cache,
                 collect_performance=args.performance,
+                cleanup_rejected_candidates=args.cleanup_rejected_candidates,
             ),
             checking=CheckConfig(
                 validation_mode=args.validation_mode,
@@ -231,8 +246,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             crash_is_interesting=not args.no_crash_interesting,
             timeout_is_interesting=args.timeout_interesting,
             inconclusive_exit_codes=inconclusive_exit_codes,
+            persistent_worker=args.persistent_worker,
         )
-        failure_check_runner = FailureCheckRunner(failure_check_config)
+        failure_check_runner: FailureCheckRunner | PersistentWorkerRunner = (
+            PersistentWorkerRunner(failure_check_config)
+            if args.persistent_worker
+            else FailureCheckRunner(failure_check_config)
+        )
         model = OnnxModel.load(args.model)
         engine = ReductionEngine(
             config=engine_config,
@@ -240,7 +260,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         workdir = args.work_dir or args.output.with_name(args.output.name + ".work")
         logger.info("retaining logs and checkpoints under %s", workdir)
-        _, report = engine.run(model, failure_check_runner, workdir, output_path=args.output)
+        try:
+            _, report = engine.run(model, failure_check_runner, workdir, output_path=args.output)
+        finally:
+            if isinstance(failure_check_runner, PersistentWorkerRunner):
+                failure_check_runner.close()
         payload = report.to_dict()
         if args.report:
             write_json(args.report, payload)

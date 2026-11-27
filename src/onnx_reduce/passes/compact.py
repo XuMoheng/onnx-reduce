@@ -83,14 +83,19 @@ class CompactFragmentsPass:
             return
         proto = model.candidate_snapshot()
         graph = proto.graph
-        if any(
-            attr.type in {onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS}
-            for node in graph.node
-            for attr in node.attribute
-        ):
-            return
         nodes = graph.node
-        if len(nodes) < 2 or not any(len(node.input) > 1 or node.attribute for node in nodes):
+        subgraph_nodes = {
+            i
+            for i, node in enumerate(nodes)
+            if any(
+                attr.type in {onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS}
+                for attr in node.attribute
+            )
+        }
+        if len(nodes) < 2 or not any(
+            (len(node.input) > 1 or node.attribute) and i not in subgraph_nodes
+            for i, node in enumerate(nodes)
+        ):
             return
         functions = {(function.domain, function.name) for function in proto.functions}
         producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
@@ -147,7 +152,8 @@ class CompactFragmentsPass:
         reductions, boundaries = [], []
         for index, node in enumerate(nodes):
             if (
-                node.domain not in {"", "ai.onnx"}
+                index in subgraph_nodes
+                or node.domain not in {"", "ai.onnx"}
                 or (node.domain, node.op_type) in functions
                 or len(node.output) != 1
                 or (kind := types.get(node.output[0])) is None
@@ -178,24 +184,30 @@ class CompactFragmentsPass:
         for anchor in islice(anchors, self.limit):
             selected, removed = set(), set()
             pending, seen = [nodes[anchor].output[0]], set()
+            touches_subgraph = False
             while pending and remaining:
                 name = pending.pop()
                 remaining -= 1
                 index = producers.get(name)
                 if index is None or name in constants or index in seen:
                     continue
+                if index in subgraph_nodes:
+                    touches_subgraph = True
+                    break
                 seen.add(index)
                 if index != anchor and index in bypasses:
-                    removed.add(index)
-                    if len(removed) > self.max_bypasses:
-                        break
-                    pending.append(nodes[index].input[bypasses[index]])
+                    if len(removed) < self.max_bypasses:
+                        removed.add(index)
+                        pending.append(nodes[index].input[bypasses[index]])
+                    else:
+                        # Cut cleanly at the bypass limit instead of dropping the anchor.
+                        selected.add(index)
                 else:
                     selected.add(index)
                     pending.extend(name for name in nodes[index].input if name)
             if not remaining:
                 return
-            if pending or not removed or len(removed) > self.max_bypasses or len(selected) < 2:
+            if touches_subgraph or pending or not removed or len(selected) < 2:
                 continue
             removed = sorted(removed)
             # Descending bypasses still address original indices. Extraction

@@ -123,23 +123,55 @@ def _try_fast_delete_nodes(model: OnnxModel, indices):
     return type(model)._from_snapshot(proto, ids, edit_options=model.edit_options)
 
 
+def _graph_captures(graph) -> set[str]:
+    """Return outer value names captured by a nested attribute graph."""
+    local = {v.name for v in graph.input if v.name}
+    local.update(t.name for t in graph.initializer if t.name)
+    local.update(t.values.name for t in graph.sparse_initializer if t.values.name)
+    local.update(name for node in graph.node for name in node.output if name)
+    refs = {v.name for v in graph.output if v.name}
+    for node in graph.node:
+        refs.update(name for name in node.input if name)
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                refs.update(_graph_captures(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for child in attr.graphs:
+                    refs.update(_graph_captures(child))
+    return refs - local
+
+
+def _node_proto_inputs(node):
+    """Yield direct inputs and outer captures of a main-graph NodeProto."""
+    for name in node.input:
+        if name:
+            yield name
+    for attr in node.attribute:
+        if attr.type == onnx.AttributeProto.GRAPH:
+            yield from _graph_captures(attr.g)
+        elif attr.type == onnx.AttributeProto.GRAPHS:
+            for child in attr.graphs:
+                yield from _graph_captures(child)
+
+
 def _proto_links(model: OnnxModel):
     from onnx_reduce.model import TensorLinks
 
     graph = model._snapshot.graph
     links = {}
-    producers = {name: i for i, node in enumerate(graph.node) for name in node.output}
+    producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
     consumers = {}
-    names = dict.fromkeys(v.name for v in graph.input)
+    names = dict.fromkeys(v.name for v in graph.input if v.name)
     inputs = set(names)
-    weights = {v.name for v in graph.initializer}
+    weights = {v.name for v in graph.initializer if v.name}
     names.update(dict.fromkeys(weights))
     for i, node in enumerate(graph.node):
-        names.update(dict.fromkeys((*node.output, *node.input)))
-        for name in node.input:
+        deps = tuple(_node_proto_inputs(node))
+        names.update(dict.fromkeys(name for name in (*node.output, *deps) if name))
+        for name in deps:
             consumers.setdefault(name, set()).add(i)
-    outputs = {v.name for v in graph.output}
-    names.update(dict.fromkeys(v.name for v in graph.output))
+    outputs = {v.name for v in graph.output if v.name}
+    names.update(dict.fromkeys(v.name for v in graph.output if v.name))
     for name in names:
         links[name] = TensorLinks(
             producers.get(name),
@@ -153,21 +185,21 @@ def _proto_links(model: OnnxModel):
 
 def _proto_dead(model: OnnxModel):
     graph = model._snapshot.graph
-    producers = {name: i for i, node in enumerate(graph.node) for name in node.output}
-    pending = [v.name for v in graph.output]
+    producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
+    pending = [v.name for v in graph.output if v.name]
     live = set()
     while pending:
         index = producers.get(pending.pop())
         if index is not None and index not in live:
             live.add(index)
-            pending.extend(graph.node[index].input)
+            pending.extend(_node_proto_inputs(graph.node[index]))
     return tuple(i for i in range(len(graph.node)) if i not in live)
 
 
 def _proto_unused(model: OnnxModel, kind):
     graph = model._snapshot.graph
-    used = {name for node in graph.node for name in node.input}
-    used.update(v.name for v in graph.output)
+    used = {name for node in graph.node for name in _node_proto_inputs(node)}
+    used.update(v.name for v in graph.output if v.name)
     return tuple(v.name for v in getattr(graph, kind) if v.name not in used)
 
 
@@ -189,8 +221,10 @@ def _proto_region_graph(model: OnnxModel):
             and all(isinstance(p, str) and 0 < len(p) <= 512 for p in path)
         ):
             modules.append((node_id, tuple(path)))
-        names.update(dict.fromkeys((*node.output, *node.input)))
-    names.update(dict.fromkeys(v.name for v in graph.output))
+        names.update(
+            dict.fromkeys(name for name in (*node.output, *_node_proto_inputs(node)) if name)
+        )
+    names.update(dict.fromkeys(v.name for v in graph.output if v.name))
 
     def complete(name):
         info = model._proto_infos.get(name)

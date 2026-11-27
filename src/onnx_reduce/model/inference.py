@@ -44,20 +44,35 @@ def _infer_type_summary(model: OnnxModel) -> bytes:
 
     try:
         inferred_proto = onnx.shape_inference.infer_shapes(model._payload)
+        graph = inferred_proto.graph
         # Match IR import semantics, including main-graph outputs whose types
-        # come from graph.output instead of intermediate value_info.
-        inferred_model = ir.from_proto(inferred_proto)
-        if not isinstance(inferred_model, ir.Model):
-            return b""
-        graph = inferred_model.graph
-        available = {value.name: value for value in graph.inputs}
-        for node in graph:
-            available.update({value.name: value for value in node.outputs if value.name})
+        # come from graph.output instead of intermediate value_info, without
+        # paying for a full ir.from_proto() round-trip of the whole model.
+        by_name: dict[str, onnx.ValueInfoProto] = {}
+        for info in graph.value_info:
+            if info.name:
+                by_name[info.name] = info
+        for info in graph.output:
+            if info.name and (info.HasField("type") or info.name not in by_name):
+                by_name[info.name] = info
+        for info in graph.input:
+            if info.name:
+                by_name[info.name] = info
+        names = dict.fromkeys(
+            name
+            for name in (
+                *(v.name for v in graph.input),
+                *(out for node in graph.node for out in node.output),
+            )
+            if name
+        )
         summary = onnx.GraphProto()
-        for value in available.values():
+        for name in names:
             info = summary.value_info.add()
-            info.name = value.name
-            info.type.CopyFrom(ir.serde.serialize_value(value).type)
+            info.name = name
+            source = by_name.get(name)
+            if source is not None and source.HasField("type"):
+                info.type.CopyFrom(source.type)
         return summary.SerializeToString(deterministic=True)
     except Exception:
         count("shape_inference_failures")

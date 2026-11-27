@@ -79,3 +79,18 @@ def test_declines_intermediate_producer_instead_of_modifying_unrelated_graph():
         [weight("w", (4, 4))],
     )
     assert list(local_tensor_candidates(proto)) == []
+
+
+def test_batched_matmul_contracts_inner_axis_without_touching_batch_dims():
+    proto = model(
+        [h.make_node("MatMul", ["q", "k"], ["scores"])],
+        [value("q", (2, 4, 8, 16)), value("k", (2, 4, 16, 8))],
+        [value("scores", (2, 4, 8, 8))],
+    )
+    source = OnnxModel.from_proto(proto)
+    resized = source.apply_candidate(Candidate((ResizeOperator(0, "contract", 4),)))
+    assert resized.validate("strict").valid
+    out = resized.to_proto()
+    assert [d.dim_value for d in out.graph.input[0].type.tensor_type.shape.dim] == [2, 4, 8, 4]
+    assert [d.dim_value for d in out.graph.input[1].type.tensor_type.shape.dim] == [2, 4, 4, 8]
+    assert resized.cost().tensor_elements < source.cost().tensor_elements

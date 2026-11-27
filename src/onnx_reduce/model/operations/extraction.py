@@ -6,6 +6,18 @@ from onnxscript import ir
 from onnx_reduce.types import EditApplicationError
 
 
+def _shape_input_names(node):
+    if node.domain not in {"", "ai.onnx"}:
+        return ()
+    if node.op_type in {"Expand", "Reshape", "Tile"} and len(node.input) > 1 and node.input[1]:
+        return (node.input[1],)
+    if node.op_type == "ConstantOfShape" and node.input and node.input[0]:
+        return (node.input[0],)
+    if node.op_type == "Slice" and len(node.input) >= 3:
+        return tuple(name for name in node.input[1:5] if name)
+    return ()
+
+
 def _copy_except(message, excluded):
     result = type(message)()
     for field, value in message.ListFields():
@@ -168,13 +180,10 @@ def extract_nodes(model, edit):
         from onnx_reduce.model.operations.constant_shapes import constant_shapes
 
         shape_names = dict.fromkeys(
-            node.input[1]
+            name
             for node in nodes
-            if node.domain == ""
-            and node.op_type in {"Expand", "Reshape"}
-            and len(node.input) > 1
-            and node.input[1] in external
-            and node.input[1] not in weights
+            for name in _shape_input_names(node)
+            if name in external and name not in weights
         )
         materialized = constant_shapes(model, shape_names)
         if not materialized:

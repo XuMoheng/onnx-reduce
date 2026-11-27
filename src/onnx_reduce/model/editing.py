@@ -21,6 +21,7 @@ from onnx_reduce.edits import (
     ResizeOperator,
     ShrinkDimension,
 )
+from onnx_reduce.model.snapshot import invalidate_derived
 from onnx_reduce.performance import count, measured
 from onnx_reduce.types import (
     EditApplicationError,
@@ -29,7 +30,36 @@ from onnx_reduce.types import (
 if TYPE_CHECKING:
     from onnx_reduce.model.adapter import OnnxModel
 
-from onnx_reduce.model.snapshot import invalidate_derived
+_PROTO_EDITS = (
+    BypassNode,
+    DropNodeAttribute,
+    ShrinkDimension,
+    ResizeOperator,
+    DeleteSubgraphNodes,
+    CleanupGraph,
+)
+
+
+def _apply_proto_edit(proto, edit, ids):
+    if isinstance(edit, ResizeOperator):
+        from onnx_reduce.model.operations.local_tensors import resize_operator
+
+        resize_operator(proto, edit)
+    elif isinstance(edit, ShrinkDimension):
+        from onnx_reduce.model.operations.tensors import shrink_dimension
+
+        shrink_dimension(proto, edit.old, edit.new)
+    elif isinstance(edit, (DeleteSubgraphNodes, CleanupGraph)):
+        from onnx_reduce.model.operations.graphs import apply_graph_edit
+
+        apply_graph_edit(proto, edit)
+    else:
+        from onnx_reduce.model.operations.rewrites import apply_rewrite
+
+        apply_rewrite(proto, edit)
+    if isinstance(edit, BypassNode) and not edit.graph_path:
+        ids = ids[: edit.index] + ids[edit.index + 1 :]
+    return ids
 
 
 @measured("clone_and_edit")
@@ -40,6 +70,8 @@ def apply_candidate(model: OnnxModel, candidate: Candidate) -> OnnxModel:
 
     if candidate.base_digest is not None and candidate.base_digest != model.canonical_hash():
         raise EditApplicationError("candidate base digest does not match the model")
+    if not candidate.edits:
+        return model.copy()
     if len(candidate.edits) == 1 and isinstance(candidate.edits[0], ExtractNodes):
         return _extract(model, candidate.edits[0])
     if (
@@ -50,63 +82,47 @@ def apply_candidate(model: OnnxModel, candidate: Candidate) -> OnnxModel:
         fast = model._try_fast_delete_nodes(candidate.edits[0].indices)
         if fast is not None:
             return fast
-    result = model.copy()
-    # Each edit addresses the result of the preceding edit.
-    for edit_index, edit in enumerate(candidate.edits):
+
+    result: OnnxModel = model
+    owned = False
+    edits = candidate.edits
+    edit_index = 0
+    while edit_index < len(edits):
+        edit = edits[edit_index]
         if isinstance(edit, ExtractNodes):
             result = _extract(result, edit)
-        elif isinstance(edit, DeleteNodes):
-            result._delete_nodes(
-                edit.indices, inference_source=model if edit_index == 0 else result
-            )
-        elif isinstance(edit, DropOutputs):
-            result._drop_outputs(edit.names)
-        elif isinstance(edit, DropInputs):
-            result._drop_inputs(edit.names)
-        elif isinstance(edit, DropInitializers):
-            result._drop_initializers(edit.names)
-        elif isinstance(
-            edit,
-            (
-                BypassNode,
-                DropNodeAttribute,
-                ShrinkDimension,
-                ResizeOperator,
-                DeleteSubgraphNodes,
-                CleanupGraph,
-            ),
-        ):
-            from onnx_reduce.model.operations.rewrites import apply_rewrite
-
+            owned = True
+            edit_index += 1
+        elif isinstance(edit, _PROTO_EDITS):
+            # Coalesce consecutive protobuf edits onto a single copied ModelProto
+            # to avoid cloning IR or paying per-step ir.to_proto/ir.from_proto.
             proto = result.to_proto()
-            if isinstance(edit, ResizeOperator):
-                from onnx_reduce.model.operations.local_tensors import resize_operator
-
-                resize_operator(proto, edit)
-            elif isinstance(edit, ShrinkDimension):
-                from onnx_reduce.model.operations.tensors import shrink_dimension
-
-                shrink_dimension(proto, edit.old, edit.new)
-            elif isinstance(edit, (DeleteSubgraphNodes, CleanupGraph)):
-                from onnx_reduce.model.operations.graphs import apply_graph_edit
-
-                apply_graph_edit(proto, edit)
-            else:
-                apply_rewrite(proto, edit)
             ids = result.node_ids
-            if isinstance(edit, BypassNode) and not edit.graph_path:
-                ids = ids[: edit.index] + ids[edit.index + 1 :]
-            try:
-                result = OnnxModel(
-                    ir.from_proto(proto), _node_ids=ids, edit_options=model.edit_options
-                )
-            except (ir.serde.SerdeError, ValueError, TypeError) as exc:
-                raise EditApplicationError(f"cannot import rewritten graph: {exc}") from exc
+            while edit_index < len(edits) and isinstance(edits[edit_index], _PROTO_EDITS):
+                ids = _apply_proto_edit(proto, edits[edit_index], ids)
+                edit_index += 1
+            result = OnnxModel._from_snapshot(proto, ids, edit_options=model.edit_options)
+            owned = True
         else:
-            raise EditApplicationError(f"unsupported edit: {type(edit).__name__}")
-        # An intermediate edit may have acquired a serialized snapshot for
-        # inference. Subsequent edits must never see that stale snapshot.
-        invalidate_derived(result)
+            if not owned:
+                result = result.copy()
+                owned = True
+            if isinstance(edit, DeleteNodes):
+                result._delete_nodes(
+                    edit.indices, inference_source=model if edit_index == 0 else result
+                )
+            elif isinstance(edit, DropOutputs):
+                result._drop_outputs(edit.names)
+            elif isinstance(edit, DropInputs):
+                result._drop_inputs(edit.names)
+            elif isinstance(edit, DropInitializers):
+                result._drop_initializers(edit.names)
+            else:
+                raise EditApplicationError(f"unsupported edit: {type(edit).__name__}")
+            edit_index += 1
+            # An intermediate edit may have acquired a serialized snapshot for
+            # inference. Subsequent edits must never see that stale snapshot.
+            invalidate_derived(result)
     return result
 
 
@@ -115,10 +131,7 @@ def _extract(model, edit):
     from onnx_reduce.model.operations.extraction import extract_nodes
 
     proto, ids = extract_nodes(model, edit)
-    try:
-        return OnnxModel(ir.from_proto(proto), _node_ids=ids, edit_options=model.edit_options)
-    except (ir.serde.SerdeError, ValueError, TypeError) as exc:
-        raise EditApplicationError(f"cannot import extracted fragment: {exc}") from exc
+    return OnnxModel._from_snapshot(proto, ids, edit_options=model.edit_options)
 
 
 def _delete_nodes(model: OnnxModel, indices: Iterable[int], *, inference_source: OnnxModel) -> None:

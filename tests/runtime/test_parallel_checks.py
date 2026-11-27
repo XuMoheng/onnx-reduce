@@ -112,3 +112,82 @@ def test_parallel_duplicate_waits_for_cache_at_exact_call_budget(tmp_path):
     assert report.failure_check_calls == 3
     assert report.cache_hits == 1
     assert report.minimality["status"] == "pass_fixed_point"
+
+
+def test_parallel_sliding_window_refills_without_waiting_for_full_batch(tmp_path):
+    class ThreeEdits:
+        name = "three_edits"
+
+        def generate(self, model):
+            if model.cost().node_count == 5:
+                yield Candidate((DeleteNodes((0,)),))
+                yield Candidate((DeleteNodes((1,)),))
+                yield Candidate((DeleteNodes((2,)),))
+
+    third_started = Event()
+
+    class WindowCheck:
+        def run(self, path):
+            if Path(path).parent.parent.name != "candidates":
+                return FailureCheckResult.INTERESTING
+            names = {node.name for node in onnx.load(path).graph.node}
+            if "n0" not in names:
+                # Candidate 0 finishes immediately as NOT_INTERESTING.
+                return FailureCheckResult.NOT_INTERESTING
+            if "n1" not in names:
+                # Candidate 1 blocks until candidate 2 has actually started in parallel.
+                assert third_started.wait(3), "sliding window did not refill while worker 2 ran"
+                return FailureCheckResult.NOT_INTERESTING
+            third_started.set()
+            return FailureCheckResult.NOT_INTERESTING
+
+    _, report = ReductionEngine([ThreeEdits()], config=EngineConfig(check_workers=2)).run(
+        OnnxModel.from_proto(chain_model(5, 4)), WindowCheck(), tmp_path
+    )
+    assert third_started.is_set()
+    assert report.minimality["status"] == "pass_fixed_point"
+
+
+def test_parallel_acceptance_cancels_stale_subprocesses_immediately(tmp_path):
+    import sys
+    import textwrap
+    import time
+
+    from onnx_reduce.failure_check.contract import make_failure_check_config
+    from onnx_reduce.failure_check.runner import FailureCheckRunner
+
+    script = tmp_path / "check.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import sys, time, onnx
+            from pathlib import Path
+            path = Path(sys.argv[1])
+            names = {n.name for n in onnx.load(path).graph.node}
+            if path.parent.parent.name == "candidates" and "n1" not in names:
+                time.sleep(10)
+            raise SystemExit(1 if "n3" in names else 0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    runner = FailureCheckRunner(
+        make_failure_check_config(
+            [sys.executable, str(script)],
+            timeout_seconds=10.0,
+            crash_is_interesting=True,
+            timeout_is_interesting=False,
+        )
+    )
+    started = time.monotonic()
+    _, report = ReductionEngine(
+        [TwoEdits()],
+        config=EngineConfig(check_workers=2, cleanup_rejected_candidates=True),
+    ).run(OnnxModel.from_proto(chain_model(4, 3)), runner, tmp_path)
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"stale speculative check was not cancelled promptly ({elapsed:.2f}s)"
+    assert report.candidates_accepted == 1
+    assert report.optimizations["discarded_check_calls"] == 1
+    # Discarded candidate file should have been cleaned up.
+    candidates = list((Path(report.work_directory) / "candidates").glob("*/model.onnx"))
+    assert len(candidates) <= 1

@@ -42,10 +42,18 @@ def plan(graph, index, kind):
     attrs = {a.name: a.i for a in node.attribute}
     if kind == "contract" and node.op_type in {"MatMul", "Gemm"} and len(node.input) >= 2:
         a, b = (extents(graph, name) for name in node.input[:2])
-        if a is None or b is None or len(a) != 2 or len(b) != 2:
+        if a is None or b is None:
             return None
-        ax = 0 if node.op_type == "Gemm" and attrs.get("transA", 0) else 1
-        bx = 1 if node.op_type == "Gemm" and attrs.get("transB", 0) else 0
+        if node.op_type == "Gemm":
+            if len(a) != 2 or len(b) != 2:
+                return None
+            ax = 0 if attrs.get("transA", 0) else 1
+            bx = 1 if attrs.get("transB", 0) else 0
+        else:
+            if len(a) < 2 or len(b) < 2:
+                return None
+            ax = len(a) - 1
+            bx = len(b) - 2
         if a[ax] != b[bx]:
             return None
         return ((node.input[0], ax), (node.input[1], bx)), a[ax], 1

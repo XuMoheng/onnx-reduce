@@ -33,9 +33,12 @@ def custom_domains(model: OnnxModel) -> tuple[str, ...]:
         return tuple(json.loads(cached))
     count("domain_scans")
     if model._ir_model is None:
+        from onnx_reduce.model.operations.graphs import walk_graphs
+
         domains = {
             n.domain
-            for n in model._snapshot.graph.node
+            for _, g in walk_graphs(model._snapshot)
+            for n in g.node
             if n.domain and n.domain not in BUILTIN_DOMAINS
         }
     else:

@@ -331,3 +331,69 @@ def test_explicit_edit_policy_survives_cache_context_and_followup_edits(enabled)
     assert parent.edit_options == EditOptions("ir")
     assert parent.apply_candidate(candidate)._ir_model is not None
     assert parent.node_count == 7
+
+
+def test_cost_is_cached_and_invalidated_on_intermediate_edits(monkeypatch):
+    from onnx_reduce.model import validation
+    from onnx_reduce.model.snapshot import invalidate_derived
+
+    calls = 0
+    original_cost = validation.cost
+
+    def counted_cost(model):
+        nonlocal calls
+        calls += 1
+        return original_cost(model)
+
+    monkeypatch.setattr(validation, "cost", counted_cost)
+    model = OnnxModel.from_proto(typed_chain())
+    first = model.cost()
+    assert model.cost() == first
+    assert calls == 1
+    invalidate_derived(model)
+    assert model.cost() == first
+    assert calls == 2
+
+
+def test_snapshot_backed_model_handles_subgraph_custom_domains_and_captures():
+    from onnx_reduce.edits import BypassNode, CleanupGraph, DeleteSubgraphNodes
+
+    branch = helper.make_graph(
+        [
+            helper.make_node("CustomOp", ["outer", "w"], ["tmp"], domain="acme.custom"),
+            helper.make_node("Identity", ["tmp"], ["out"]),
+        ],
+        "branch",
+        [],
+        [tensor_value("out")],
+    )
+    proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Neg", ["x"], ["outer"]),
+                helper.make_node("If", ["cond"], ["y"], then_branch=branch, else_branch=branch),
+            ],
+            "nested_custom",
+            [tensor_value("x"), tensor_value("cond", onnx.TensorProto.BOOL, ())],
+            [tensor_value("y")],
+            initializer=[helper.make_tensor("w", onnx.TensorProto.FLOAT, [1], [1.0])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("acme.custom", 1)],
+    )
+    model = OnnxModel.from_proto(proto)
+    with collect_performance(True) as stats:
+        rewritten = model.apply_candidate(Candidate((BypassNode(0, 0), CleanupGraph())))
+        assert rewritten._ir_model is None
+        assert rewritten.custom_domains() == ("acme.custom",)
+        assert rewritten.unused_input_names() == ()
+        assert rewritten.unused_initializer_names() == ()
+        assert rewritten.dead_node_indices() == ()
+        assert rewritten.tensor_index()["x"].consumers == (0,)
+        assert rewritten.tensor_index()["w"].consumers == (0,)
+        assert stats.counters["lazy_ir_imports"] == 0
+    # Deleting the inner node works on the coalesced proto path too.
+    pruned = rewritten.apply_candidate(
+        Candidate((DeleteSubgraphNodes(((0, "then_branch", -1),), (1,)),))
+    )
+    assert pruned._ir_model is None
+    assert pruned.custom_domains() == ("acme.custom",)
