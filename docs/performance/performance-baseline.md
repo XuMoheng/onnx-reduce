@@ -5,7 +5,7 @@
 
 ## 运行基准
 
-从 `1012-perf/`（包含 `pyproject.toml` 的仓库根目录）执行，先按贡献指南安装依赖：
+从仓库根目录（包含 `pyproject.toml` 的目录）执行，先按贡献指南安装依赖：
 
 ```bash
 uv run --locked python benchmarks/reduction.py \
@@ -190,8 +190,7 @@ uv run --locked python benchmarks/reduction.py \
 
 `--case gated` 每三个原始节点有一个必须保留，暴露细分与重启放大；
 `--case one-stubborn-init` 要求保留中间编号的 initializer，检验批量失败后细分。
-`--model-edit-mode ir|auto` 独立选择模型准备；`--search-policy restart|cursor`
-仅用于 staged。排序实验、校验缓存和 checkpoint 开关也可分别传入基准脚本。
+`--search-policy restart|cursor` 仅用于 staged。校验缓存开关也可单独传入基准脚本。
 
 `prepare_batch56_baseline.py` 冻结原 perf 源码并移入同一份基准定义；
 `batch56.py` 串行执行准备、搜索、完整收敛与采集开关消融；

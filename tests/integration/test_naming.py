@@ -174,14 +174,9 @@ def test_grouped_configuration_preserves_flat_manifest_and_validates_combination
         search=SearchConfig(scheduler="staged", goal="complete"),
         execution=ExecutionConfig(max_candidate_check_calls=7),
         checking=CheckConfig(validation_mode="structural"),
-        experiments=ExperimentConfig(search_policy="cursor", history_order="defer"),
+        experiments=ExperimentConfig(search_policy="cursor"),
     )
     assert EngineConfig(**grouped.to_dict()) == grouped
     assert EngineConfig(**asdict(grouped)) == grouped
     with pytest.raises(ValueError, match="requires scheduler=staged"):
         EngineConfig(experiments=ExperimentConfig(search_policy="cursor"))
-    with pytest.raises(ValueError, match="history/direction"):
-        EngineConfig(
-            search=SearchConfig(scheduler="staged"),
-            experiments=ExperimentConfig(history_order="defer"),
-        )

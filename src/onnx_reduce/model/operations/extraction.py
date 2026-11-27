@@ -1,9 +1,28 @@
 """Extract a live fragment without cloning discarded nodes and tensor payloads."""
 
+import math
+
+import numpy as np
 import onnx
-from onnxscript import ir
+from onnx import numpy_helper
 
 from onnx_reduce.types import EditApplicationError
+
+_MAX_PROMOTED_CONSTANT_ELEMENTS = 64
+_PROMOTABLE_NP_DTYPES = {
+    onnx.TensorProto.FLOAT: np.float32,
+    onnx.TensorProto.FLOAT16: np.float16,
+    onnx.TensorProto.DOUBLE: np.float64,
+    onnx.TensorProto.INT8: np.int8,
+    onnx.TensorProto.UINT8: np.uint8,
+    onnx.TensorProto.INT16: np.int16,
+    onnx.TensorProto.UINT16: np.uint16,
+    onnx.TensorProto.INT32: np.int32,
+    onnx.TensorProto.UINT32: np.uint32,
+    onnx.TensorProto.INT64: np.int64,
+    onnx.TensorProto.UINT64: np.uint64,
+    onnx.TensorProto.BOOL: np.bool_,
+}
 
 
 def _shape_input_names(node):
@@ -15,7 +34,34 @@ def _shape_input_names(node):
         return (node.input[0],)
     if node.op_type == "Slice" and len(node.input) >= 3:
         return tuple(name for name in node.input[1:5] if name)
+    if node.op_type in {"Pad", "Resize"} and len(node.input) > 1:
+        return tuple(name for name in node.input[1:4] if name)
+    if (
+        node.op_type in {"Unsqueeze", "Squeeze", "Gather", "GatherElements", "GatherND"}
+        and len(node.input) > 1
+        and node.input[1]
+    ):
+        return (node.input[1],)
+    if node.op_type == "Clip" and len(node.input) > 1:
+        return tuple(name for name in node.input[1:3] if name)
     return ()
+
+
+def _small_concrete_spec(info: onnx.ValueInfoProto | None):
+    if info is None or not info.HasField("type") or not info.type.HasField("tensor_type"):
+        return None
+    tensor = info.type.tensor_type
+    np_dtype = _PROMOTABLE_NP_DTYPES.get(tensor.elem_type)
+    if np_dtype is None or not tensor.HasField("shape"):
+        return None
+    dims = []
+    for dim in tensor.shape.dim:
+        if not dim.HasField("dim_value") or dim.dim_value < 0:
+            return None
+        dims.append(dim.dim_value)
+    if math.prod(dims) > _MAX_PROMOTED_CONSTANT_ELEMENTS:
+        return None
+    return np_dtype, tuple(dims)
 
 
 def _copy_except(message, excluded):
@@ -185,7 +231,10 @@ def extract_nodes(model, edit):
             for name in _shape_input_names(node)
             if name in external and name not in weights
         )
-        materialized = constant_shapes(model, shape_names)
+        allow_scalars = any(
+            node.op_type not in {"Expand", "Reshape", "Tile", "ConstantOfShape"} for node in nodes
+        )
+        materialized = constant_shapes(model, shape_names, allow_scalars=allow_scalars)
         if not materialized:
             raise EditApplicationError("fragment has no bounded constant shape boundary")
         weights = {**weights, **materialized}
@@ -204,23 +253,54 @@ def extract_nodes(model, edit):
         if name in external and name not in weights and name not in view.sparse_weights
     ]
     boundary = tuple(dict.fromkeys((*input_names, *outputs)))
-    infos = {}
-    missing = []
+    infos: dict[str, onnx.ValueInfoProto] = {}
+    missing: list[str] = []
     for name in boundary:
         info = view.infos.get(name)
-        value = (
-            ir.serde.deserialize_value_info_proto(info, None)
-            if info is not None
-            else ir.Value(name=name)
-        )
-        infos[name] = value
-        if value.type is None or (isinstance(value.type, ir.TensorType) and value.shape is None):
-            missing.append(value)
-    inferred = model._infer_value_types(missing)
+        if info is not None:
+            infos[name] = info
+            has_type = info.HasField("type")
+            if not has_type or (
+                info.type.HasField("tensor_type")
+                and (
+                    not info.type.tensor_type.elem_type
+                    or not info.type.tensor_type.HasField("shape")
+                )
+            ):
+                missing.append(name)
+        else:
+            missing.append(name)
+    inferred = model._infer_value_infos(missing) if missing else {}
+    promoted_constants: dict[str, onnx.TensorProto] = {}
+    if edit.promote_constants:
+        for name in input_names:
+            source_info = infos.get(name)
+            inferred_info = inferred.get(name)
+            spec = _small_concrete_spec(inferred_info) or _small_concrete_spec(source_info)
+            if spec is not None:
+                np_dtype, dims = spec
+                promoted_constants[name] = numpy_helper.from_array(
+                    np.zeros(dims, dtype=np_dtype), name
+                )
+        if not promoted_constants:
+            raise EditApplicationError(
+                "fragment has no small concrete boundary inputs to promote as constants"
+            )
+        for tensor in promoted_constants.values():
+            graph.initializer.append(tensor)
+        input_names = [name for name in input_names if name not in promoted_constants]
     for names, destination in ((input_names, graph.input), (outputs, graph.output)):
         for name in names:
-            info = ir.serde.serialize_value(inferred.get(name, infos[name]))
-            destination.append(info)
+            source_info = infos.get(name)
+            inferred_info = inferred.get(name)
+            entry = onnx.ValueInfoProto(name=name)
+            if inferred_info is not None and inferred_info.HasField("type"):
+                entry.type.CopyFrom(inferred_info.type)
+            elif source_info is not None and source_info.HasField("type"):
+                entry.type.CopyFrom(source_info.type)
+            if source_info is not None and source_info.doc_string:
+                entry.doc_string = source_info.doc_string
+            destination.append(entry)
     defined = produced | external
     graph.value_info.extend(
         v for v in source.graph.value_info if v.name in defined and v.name not in boundary

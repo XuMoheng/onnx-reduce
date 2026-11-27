@@ -40,7 +40,6 @@ docs/
 ## 命令与路径约定
 
 文档中的命令均从 **Git 仓库根目录**（包含 `pyproject.toml` 的目录）执行。
-当前性能工作区对应 `1012-perf/`，克隆到其他位置时以实际仓库根目录为准。
 先按 README 安装依赖。`your-backend`、`YOUR_TARGET_ERROR` 和 `/absolute/path/...`
 表示必须替换的内容；`examples/relu/` 中的教学示例无需外部后端。
 

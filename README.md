@@ -28,7 +28,7 @@ uv sync --locked
 uv run --locked onnx-reduce --help
 ```
 
-`uv sync --locked` 会安装项目及开发依赖。运行依赖是 `onnx` 和 `onnxscript`，
+`uv sync --locked` 会安装项目及开发依赖。运行依赖仅需 `onnx`，
 具体版本约束见 [pyproject.toml](pyproject.toml)，锁定环境见 [uv.lock](uv.lock)。
 
 也可以在仓库根目录使用 pip 安装：

@@ -209,11 +209,7 @@ def worker(args):
         )
     config = EngineConfig(
         cache_enabled=not args.no_cache,
-        model_edit_mode=args.model_edit_mode,
         search_policy=args.search_policy,
-        history_order=args.history_order,
-        direction_order=args.direction_order,
-        checkpoint_reuse=not args.no_checkpoint_reuse,
         validation_cache_enabled=not args.no_validation_cache,
         collect_performance=not args.no_performance,
         max_candidate_check_calls=args.candidate_budget if args.budget == "calls" else None,
@@ -283,10 +279,7 @@ def run_worker(args, case, budget, repeat, enabled, scheduler, batch):
         args.trigger_position,
     ]
     command += ["--module-width", str(args.module_width)]
-    for option in ("model-edit-mode", "search-policy", "history-order", "direction-order"):
-        command += ["--" + option, getattr(args, option.replace("-", "_"))]
-    if args.no_checkpoint_reuse:
-        command.append("--no-checkpoint-reuse")
+    command += ["--search-policy", args.search_policy]
     if args.no_validation_cache:
         command.append("--no-validation-cache")
     if not enabled:
@@ -432,11 +425,7 @@ def main():
     parser.add_argument("--test", help="real backend interestingness command")
     parser.add_argument("--signature-regex")
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--model-edit-mode", choices=("ir", "auto"), default="ir")
     parser.add_argument("--search-policy", choices=("restart", "cursor"), default="restart")
-    parser.add_argument("--history-order", choices=("off", "defer"), default="off")
-    parser.add_argument("--direction-order", choices=("fixed", "adaptive"), default="fixed")
-    parser.add_argument("--no-checkpoint-reuse", action="store_true")
     parser.add_argument("--no-validation-cache", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-performance", action="store_true", help=argparse.SUPPRESS)

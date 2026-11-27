@@ -7,21 +7,10 @@ from typing import Any
 
 from onnx_reduce.edits import Candidate, DeleteNodes
 from onnx_reduce.passes.base import RemovalGroup
-from onnx_reduce.passes.groups import is_coarse
+from onnx_reduce.passes.groups import contiguous_partitions, is_coarse, partition_sizes
 from onnx_reduce.types import NodeSearchModel
 
-
-def _granularities(node_count: int) -> tuple[int, ...]:
-    if node_count <= 0:
-        return ()
-    if node_count == 1:
-        return (1,)
-    sizes = []
-    size = node_count // 2
-    while size >= 1:
-        sizes.append(size)
-        size //= 2
-    return tuple(dict.fromkeys(sizes))
+_granularities = partition_sizes
 
 
 class DeleteNodesPass:
@@ -44,11 +33,23 @@ class DeleteNodesPass:
 
     def generate(self, model: Any) -> Iterator[Candidate]:
         count = model.node_count
-        for granularity in _granularities(count):
-            for start in range(0, count, granularity):
-                indices = tuple(range(start, min(start + granularity, count)))
-                if indices:
+        all_indices = tuple(range(count))
+        seen: set[tuple[int, ...]] = set()
+        for granularity in partition_sizes(count):
+            chunks = list(contiguous_partitions(count, granularity))
+            for indices in chunks:
+                if indices and indices not in seen:
+                    seen.add(indices)
                     yield Candidate((DeleteNodes(indices),))
+            # Zeller ddmin complement (keep-chunk) direction at coarse granularities
+            # (cuts >= 75% in one check without doubling O(N) fine deletion sweeps).
+            if count >= 4 and max(2, count // 4) <= granularity < count // 2:
+                for indices in chunks:
+                    excluded = set(indices)
+                    complement = tuple(i for i in all_indices if i not in excluded)
+                    if complement and complement not in seen:
+                        seen.add(complement)
+                        yield Candidate((DeleteNodes(complement),))
 
     def generate_stage(self, model: Any, stage: str) -> Iterator[Candidate]:
         if stage == "cleanup":

@@ -36,7 +36,7 @@ def test_external_data_load_errors_are_diagnostic(tmp_path, capsys, location):
     assert not (tmp_path / "out.onnx.work").exists()
 
 
-def test_unsupported_ir_type_is_a_diagnostic_cli_error(tmp_path, capsys):
+def test_map_type_model_loads_and_validates_directly(tmp_path):
     map_type = helper.make_map_type_proto(
         TensorProto.INT64,
         helper.make_tensor_type_proto(TensorProto.FLOAT, [1]),
@@ -44,12 +44,9 @@ def test_unsupported_ir_type_is_a_diagnostic_cli_error(tmp_path, capsys):
     value = helper.make_value_info("x", map_type)
     source = tmp_path / "map.onnx"
     onnx.save(helper.make_model(helper.make_graph([], "map", [value], [value])), source)
-    assert main([str(source), "--test", "must-not-run", "-o", str(tmp_path / "out")]) == 2
-    message = capsys.readouterr().err
-    assert str(source) in message
-    assert "cannot import ONNX model" in message
-    assert "Map types are not supported" in message
-    assert not (tmp_path / "out").exists()
+    model = OnnxModel.load(source)
+    assert model.validate("strict").valid
+    assert model.canonical_hash() == model.copy().canonical_hash()
 
 
 @pytest.mark.parametrize(

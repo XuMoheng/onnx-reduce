@@ -82,16 +82,12 @@ class PreparationCaches:
     edits: MetadataCache = field(init=False)
     shapes: MetadataCache = field(init=False)
     validations: MetadataCache = field(init=False)
-    domains: MetadataCache = field(init=False)
 
     def __post_init__(self):
         self.edits = MetadataCache("edit", enabled=self.enabled)
         self.shapes = MetadataCache("shape", enabled=self.enabled)
         self.validations = MetadataCache(
             "validation", enabled=self.enabled and self.validation_cache_enabled
-        )
-        self.domains = MetadataCache(
-            "domain", enabled=self.enabled and self.validation_cache_enabled
         )
 
 

@@ -1,12 +1,11 @@
 """Try complete live fragments, rather than deleting nodes behind fixed outputs."""
 
 from collections import defaultdict, deque
-from itertools import islice, zip_longest
+from itertools import combinations, islice, zip_longest
 
 from onnx_reduce.edits import Candidate, ExtractNodes
-from onnx_reduce.model.operations.extraction import _shape_input_names
-from onnx_reduce.passes.delete_nodes import _granularities
-from onnx_reduce.passes.groups import is_coarse
+from onnx_reduce.model.operations.extraction import _shape_input_names, _small_concrete_spec
+from onnx_reduce.passes.groups import contiguous_partitions, is_coarse, partition_sizes
 
 
 class ExtractNodesPass:
@@ -35,11 +34,69 @@ class ExtractNodesPass:
             ),
         )
         groups = ((items[0],) for items in representatives)
-        partitions = (
-            tuple(range(start, min(start + size, count)))
-            for size in _granularities(count)
-            for start in range(0, count, size)
-        )
+
+        def _cone_and_pair_groups():
+            if count < 4:
+                return
+            producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
+            consumers = defaultdict(list)
+            for i, node in enumerate(nodes):
+                for name in node.input:
+                    src = producers.get(name)
+                    if src is not None:
+                        consumers[src].append(i)
+
+            def ancestors(target: int) -> set[int]:
+                visited = {target}
+                stack = [target]
+                while stack:
+                    cur = stack.pop()
+                    for name in nodes[cur].input:
+                        src = producers.get(name)
+                        if src is not None and src not in visited:
+                            visited.add(src)
+                            stack.append(src)
+                return visited
+
+            def descendants(source: int) -> set[int]:
+                visited = {source}
+                stack = [source]
+                while stack:
+                    cur = stack.pop()
+                    for nxt in consumers.get(cur, ()):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                return visited
+
+            # Prefer genuinely rare anchor families (frequency < count / 2) for cone/pair slices.
+            rare = [items[0] for items in representatives[:4] if len(items) * 2 < count]
+            for anchor in rare[:2]:
+                cone = tuple(sorted(ancestors(anchor)))
+                if 1 < len(cone) < count:
+                    yield cone
+            for left, right in combinations(sorted(rare), 2):
+                yield (left, right)
+                causal = tuple(sorted(ancestors(right) & descendants(left)))
+                if 2 < len(causal) < count:
+                    yield causal
+
+        def _partitions():
+            sizes = partition_sizes(count)
+            if not sizes:
+                return
+            half = sizes[0]
+            yield from contiguous_partitions(count, half)
+            # O(log N) prefix/suffix trims isolate cross-midpoint intervals
+            # before scanning O(N) fine dyadic chunks.
+            for size in sizes[1:]:
+                yield tuple(range(size, count))
+                yield tuple(range(0, count - size))
+            yield from _cone_and_pair_groups()
+            for size in sizes[1:]:
+                yield from contiguous_partitions(count, size)
+
+        partitions = _partitions()
         seen = set()
         for pair in zip_longest(groups, partitions):
             for group in pair:
@@ -57,6 +114,7 @@ class ExtractNodesPass:
         graph = model.candidate_snapshot().graph
         producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
         weights = {tensor.name for tensor in graph.initializer}
+        infos = {v.name: v for v in (*graph.input, *graph.value_info, *graph.output) if v.name}
         pending = deque()
         regions = 0
         half = max(1, len(graph.node) // 2)
@@ -76,7 +134,8 @@ class ExtractNodesPass:
             yield Candidate((ExtractNodes(group),))
             variants = [None]
             if len(group) == 1:
-                names = tuple(name for name in graph.node[group[0]].output if name)
+                node = graph.node[group[0]]
+                names = tuple(name for name in node.output if name)
                 # A single named output is already represented by the default
                 # projection; multi-output nodes need per-output witnesses.
                 variants = [None] + ([(name,) for name in names] if len(names) > 1 else [])
@@ -86,6 +145,13 @@ class ExtractNodesPass:
                             (ExtractNodes(group, outputs=outputs, materialize_shapes=True),)
                         )
                     yield Candidate((ExtractNodes(group, outputs=outputs),))
+                if len(graph.node) > 1 and any(
+                    name
+                    and name not in weights
+                    and _small_concrete_spec(infos.get(name)) is not None
+                    for name in node.input
+                ):
+                    pending.append(ExtractNodes(group, promote_constants=True))
             else:
                 regions += 1
             for outputs in variants:

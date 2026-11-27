@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import pytest
 from onnx import helper
-from onnxscript import ir
 
 from onnx_reduce.edits import Candidate, DeleteNodes, DropInputs, DropOutputs
-from onnx_reduce.model import OnnxModel
+from onnx_reduce.model import OnnxModel, editing
 from onnx_reduce.search.regions import NodeRegion
 from tests.helpers import chain_model, control_flow_model, tensor_value
 
@@ -18,7 +17,7 @@ def test_clone_and_composite_edits_preserve_lineage_and_parent_bytes():
     digest, cost = model.canonical_hash(), model.cost()
     clone = model.copy()
     assert clone.node_ids == model.node_ids == tuple(range(7))
-    assert all(a is not b for a, b in zip(model._model.graph, clone._model.graph, strict=True))
+    assert clone._snapshot is not model._snapshot
     edits = (DeleteNodes((0,)), DeleteNodes((0, 2)), DeleteNodes((1,)))
     reduced = model.apply_candidate(Candidate(edits, base_digest=digest))
     sequential = model
@@ -26,7 +25,7 @@ def test_clone_and_composite_edits_preserve_lineage_and_parent_bytes():
         sequential = sequential.apply_candidate(Candidate((edit,)))
     assert reduced.node_ids == sequential.node_ids == (2, 5, 6)
     assert dict(reduced.id_to_index) == {2: 0, 5: 1, 6: 2}
-    assert len(reduced._node_ids) == reduced.node_count
+    assert len(reduced.node_ids) == reduced.node_count
     assert reduced.canonical_hash() == sequential.canonical_hash()
     assert reduced.validate().valid
     assert model.node_ids == tuple(range(7))
@@ -42,13 +41,14 @@ def test_clone_and_composite_edits_preserve_lineage_and_parent_bytes():
 def test_unnamed_and_duplicate_nodes_have_distinct_ids_after_sort(name, monkeypatch):
     # Independent nodes admit multiple valid topologies. Exercise a sorter
     # choosing another one, rather than relying on today's tie-breaking rule.
-    original_sort = ir.Graph.sort
+    def reverse_sort(graph, ids):
+        nodes = list(reversed(graph.node))
+        del graph.node[:]
+        graph.node.extend(nodes)
+        return tuple(reversed(ids))
 
-    def reorder(graph):
-        original_sort(graph)
-        graph.extend(reversed(list(graph)))
-
-    monkeypatch.setattr(ir.Graph, "sort", reorder)
+    monkeypatch.setattr(editing, "_is_graph_ordered", lambda graph: False)
+    monkeypatch.setattr(editing, "_toposort_graph", reverse_sort)
     nodes = [
         helper.make_node("Identity", ["x"], ["a"], name=name),
         helper.make_node("Identity", ["x"], ["y"], name=name),
@@ -113,5 +113,5 @@ def test_subgraph_nodes_do_not_enter_main_graph_identity():
     reduced = model.apply_candidate(Candidate((DeleteNodes((0,)),)))
     assert reduced.node_ids == ()
     assert dict(reduced.id_to_index) == {}
-    assert len(reduced._node_ids) == 0
+    assert len(reduced.node_ids) == 0
     assert reduced.validate().valid

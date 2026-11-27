@@ -25,26 +25,25 @@ src/onnx_reduce/
 │   ├── base.py          # Scheduler 协议
 │   ├── types.py         # 候选反馈、调度记录、覆盖摘要
 │   ├── state.py         # 共享版本、覆盖记账与统计，不包含选择策略
-│   ├── legacy.py        # 固定 pass 顺序，接受后重启
-│   ├── stateful.py      # 有状态分区、尺度复用与轮转
+│   ├── legacy.py        # 确定性 pass 顺序，接受后原地继续并轮转至整轮无进展
+│   ├── stateful.py      # 有状态分区、尺度复用、轮转与并行前瞻
 │   ├── staged.py        # 编排阶段、区域和清理机会
 │   ├── progress.py      # 阶段转换、停滞证据与接受成本
 │   ├── rotation.py      # pass 轮转、量子及跨接受的公平性状态
 │   ├── coverage.py      # 确定性覆盖枚举、独立 Finalizer 与版本失效
 │   ├── regions.py       # 模块、无分叉链与拓扑区域
-│   └── cursors.py       # 稳定身份游标与有界历史排序
+│   └── cursors.py       # 稳定身份细搜索游标
 ├── types.py             # 模型协议、成本、校验结果、落盘产物与图摘要
 ├── edits.py             # 候选及有序编辑的数据描述
-├── model/               # ONNX 模型表示与操作
+├── model/               # 纯 onnx.ModelProto 模型表示与操作
 │   ├── __init__.py      # 保留 OnnxModel、TensorLinks 导入入口
-│   ├── adapter.py       # 表示所有权、稳定 ID、按需 IR 与对外接口
-│   ├── queries.py       # 连接、区域、死节点和无用资源查询
-│   ├── editing.py       # 有序编辑、克隆、边界提升与身份维护
-│   ├── inference.py     # shape / type 推导摘要
-│   ├── validation.py    # 成本、domain 策略、模型和实际产物校验
-│   ├── protobuf.py      # 保守快速删除与平坦图查询，无隐式混入继承
+│   ├── adapter.py       # 持有 ModelProto 快照、稳定 ID 与对外接口
+│   ├── queries.py       # 纯 protobuf 连接、区域、死节点与无用资源查询（含嵌套捕获）
+│   ├── editing.py       # 有序合并 protobuf 编辑、克隆、边界提升与身份维护
+│   ├── inference.py     # shape / type 推导摘要（纯 protobuf）
+│   ├── validation.py    # 成本、快速结构成本、domain 策略、模型和实际产物校验
 │   ├── snapshot.py      # 拥有 proto、确定性字节和摘要；统一编辑后失效
-│   └── operations/      # graphs、rewrites、tensors、local_tensors 的具体操作
+│   └── operations/      # graphs、rewrites、tensors、local_tensors、extraction、constant_shapes 的具体操作
 ├── passes/              # 内置候选生成规则和默认执行顺序
 │   ├── base.py          # pass 协议及可选节点、游标、阶段能力
 │   ├── drop_outputs.py
@@ -137,9 +136,9 @@ engine 把反馈交回 scheduler，并在接受后切换当前模型、保存 ch
 | `drop_outputs` | 优先批量删除除第一个以外的输出，再尝试除最后一个以外的输出；未接受时按平衡分区细分到全部单项，始终保留至少一个输出；不隐式删除生产节点 |
 | `remove_unused` | 先尝试整体删除不通向图输出的死节点，再分别整组删除未使用输入、initializer；未接受的资源批次细分到全部单项 |
 | `shrink_tensors` | 对具体维度 d 尝试 1、d//2、d−1；协调修改图接口、dense initializer、Constant 张量和直接使用的 shape 向量；在常规节点删除前完成可接受的缩维，减少接受后重复的删除扫描 |
-| `delete_nodes` | 按当前主图节点顺序删除连续块；块大小从节点数的一半向下整除到 1，单节点图尝试删除该节点 |
-| `bypass_nodes` | 对有单个非空输出的主图节点，逐一尝试用其非空输入替代输出，然后移除该节点，不提升新输入 |
-| `simplify_attributes` | 根据当前 opset 的标准算子 schema，逐一删除显式设置的可选属性；跳过必需属性、图属性、自定义算子和本地函数 |
+| `delete_nodes` | 按当前主图节点顺序删除连续块及补集块；块大小从节点数的一半向下整除到 1，单节点图尝试删除该节点 |
+| `bypass_nodes` | 先按类型/形状兼容性对可旁路节点执行粗到细批量旁路（附带 `CleanupGraph`），再逐一尝试用每个非空输入替代输出并移除节点 |
+| `simplify_attributes` | 根据当前 opset 的标准算子 schema，先粗到细批量删除可选属性，再逐一尝试删除；跳过必需属性、图属性、自定义算子和本地函数 |
 | `reduce_subgraphs` | 递归访问属性子图，尝试旁路、可选属性删除和分组节点删除；保留子图接口槽位 |
 | `combinations` | 有界枚举非连续节点删除、多个旁路、属性/维度编辑与旁路或删除的组合；组合后清理无用资源，整体判定 |
 | `extract_nodes` | 在原有 pass 后完整扫描家族代表及标准尺度分区，包含每个主图单节点；其判定与成本规则和其他候选相同 |
@@ -306,17 +305,15 @@ Runner 负责执行并观察，matcher 负责判定是否仍是目标故障。�
 新增校验缓存以内容摘要、请求模式和有效模式为身份，保存完整 ValidationResult；
 域缓存以内容摘要为身份，保存域名摘要。接受候选立即切换基准，成功候选不保留在编辑缓存中。
 
-五类缓存各自采用 LRU，最多 4096 项、8 MiB 编码键值，合计最多 40 MiB 编码元数据，另有
-受项数限制的 Python 容器开销；不保留候选模型、权重或有图引用的 IR 值。超大条目不保留，
+四类缓存各自采用 LRU，最多 4096 项、8 MiB 编码键值，合计最多 32 MiB 编码元数据，另有
+受项数限制的 Python 容器开销；不保留候选模型或权重。超大条目不保留，
 淘汰后重新计算。此限制不包含当前模型、序列化快照及推导过程的临时内存。
 
 不做语义等价判断，也不跨运行复用。`inconclusive` 判定不进入决策缓存；
 shape 推导失败属于固定基准的准备结果，可以缓存。初检和最终复检始终绕过判定缓存。
 判定缓存命中不执行进程、不消耗候选调用配额；编辑缓存命中还省掉克隆与校验，
-内容命中省掉候选落盘。`--no-cache` 同时关闭上述五类缓存；一次导出快照复用仍生效。
-`--no-validation-cache` 单独关闭校验和域缓存。最终实际产物重新加载后的校验不复用搜索校验缓存。
-显式启用的 `--history-order defer` 使用另一份至多 4096 项 / 8 MiB 历史，只有排序作用；
-最多 8 项当前版本预取尝试及当前阶段游标单独占用内存。`--no-cache` 不关闭这种调度状态。
+内容命中省掉候选落盘。`--no-cache` 同时关闭上述四类缓存；一次导出快照复用仍生效。
+`--no-validation-cache` 单独关闭校验缓存。最终实际产物重新加载后的校验不复用搜索校验缓存。
 该选项不提供随机故障的多次采样或统计保证。
 
 调用配额只限制候选的实际判定。时间预算是包含初检的软墙钟限制，

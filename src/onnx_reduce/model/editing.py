@@ -1,11 +1,12 @@
-"""Apply ordered edits to owned clones; preserve node identities and invalidate snapshots."""
+"""Apply ordered edits directly to cloned ModelProtos while preserving node lineage."""
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from onnxscript import ir
+import onnx
 
 from onnx_reduce.edits import (
     BypassNode,
@@ -21,45 +22,244 @@ from onnx_reduce.edits import (
     ResizeOperator,
     ShrinkDimension,
 )
-from onnx_reduce.model.snapshot import invalidate_derived
-from onnx_reduce.performance import count, measured
-from onnx_reduce.types import (
-    EditApplicationError,
-)
+from onnx_reduce.model.operations.extraction import _copy_except
+from onnx_reduce.model.queries import node_proto_inputs, unused_graph_resources
+from onnx_reduce.performance import count, measure, measured
+from onnx_reduce.types import EditApplicationError
 
 if TYPE_CHECKING:
     from onnx_reduce.model.adapter import OnnxModel
 
-_PROTO_EDITS = (
-    BypassNode,
-    DropNodeAttribute,
-    ShrinkDimension,
-    ResizeOperator,
-    DeleteSubgraphNodes,
-    CleanupGraph,
-)
+
+def _value_info_needs_inference(info: onnx.ValueInfoProto | None) -> bool:
+    if info is None or not info.HasField("type"):
+        return True
+    if info.type.HasField("tensor_type"):
+        tensor = info.type.tensor_type
+        return not tensor.elem_type or not tensor.HasField("shape")
+    return False
 
 
-def _apply_proto_edit(proto, edit, ids):
+def _build_value_info(
+    name: str,
+    source: onnx.ValueInfoProto | None,
+    inferred: onnx.ValueInfoProto | None,
+) -> onnx.ValueInfoProto:
+    info = onnx.ValueInfoProto(name=name)
+    if inferred is not None and inferred.HasField("type"):
+        info.type.CopyFrom(inferred.type)
+    elif source is not None and source.HasField("type"):
+        info.type.CopyFrom(source.type)
+    if source is not None and source.doc_string:
+        info.doc_string = source.doc_string
+    return info
+
+
+def _graph_infos(graph: onnx.GraphProto) -> dict[str, onnx.ValueInfoProto]:
+    infos = {
+        v.name: onnx.helper.make_tensor_value_info(v.name, v.data_type, list(v.dims))
+        for v in graph.initializer
+        if v.name
+    }
+    infos.update({v.name: v for v in (*graph.input, *graph.value_info, *graph.output) if v.name})
+    return infos
+
+
+def _is_graph_ordered(graph: onnx.GraphProto) -> bool:
+    available = {v.name for v in graph.input if v.name}
+    available.update(t.name for t in graph.initializer if t.name)
+    available.update(t.values.name for t in graph.sparse_initializer if t.values.name)
+    for node in graph.node:
+        for name in node_proto_inputs(node):
+            if name not in available:
+                return False
+        available.update(name for name in node.output if name)
+    return True
+
+
+def _toposort_graph(graph: onnx.GraphProto, ids: tuple[int, ...]) -> tuple[int, ...]:
+    """Kahn topological sort preserving original relative order; keeps ids aligned."""
+    nodes = list(graph.node)
+    count_nodes = len(nodes)
+    if count_nodes <= 1:
+        return ids
+    producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
+    indegree = [0] * count_nodes
+    dependents: list[list[int]] = [[] for _ in range(count_nodes)]
+    for i, node in enumerate(nodes):
+        deps = {producers[name] for name in node_proto_inputs(node) if name in producers}
+        deps.discard(i)
+        indegree[i] = len(deps)
+        for dep in deps:
+            dependents[dep].append(i)
+    ready = [i for i in range(count_nodes) if indegree[i] == 0]
+    heapq.heapify(ready)
+    order: list[int] = []
+    while ready:
+        current = heapq.heappop(ready)
+        order.append(current)
+        for nxt in dependents[current]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                heapq.heappush(ready, nxt)
+    if len(order) != count_nodes:
+        # Cyclic graph: preserve original order and let checker reject it.
+        return ids
+    reordered_nodes = [nodes[i] for i in order]
+    del graph.node[:]
+    graph.node.extend(reordered_nodes)
+    return tuple(ids[i] for i in order)
+
+
+def _delete_nodes_proto(
+    proto: onnx.ModelProto,
+    indices: Iterable[int],
+    ids: tuple[int, ...],
+    *,
+    inference_source: OnnxModel,
+) -> tuple[int, ...]:
+    """Delete main-graph nodes and promote still-used boundary outputs to graph inputs."""
+    graph = proto.graph
+    node_count = len(graph.node)
+    selected: list[int] = []
+    seen: set[int] = set()
+    for index in indices:
+        if index < 0 or index >= node_count:
+            raise EditApplicationError(f"node index {index} is out of range")
+        if index not in seen:
+            seen.add(index)
+            selected.append(index)
+    if not selected:
+        return ids
+
+    referenced = {
+        name
+        for i, node in enumerate(graph.node)
+        if i not in seen
+        for name in node_proto_inputs(node)
+    }
+    outputs = {v.name for v in graph.output if v.name}
+    existing_inputs = {v.name for v in graph.input if v.name}
+    removed = {name for i in selected for name in graph.node[i].output if name}
+    promoted: list[str] = []
+    promoted_set: set[str] = set()
+    for i in selected:
+        for name in graph.node[i].output:
+            if name and (name in referenced or name in outputs) and name not in promoted_set:
+                promoted_set.add(name)
+                promoted.append(name)
+
+    infos = _graph_infos(graph)
+    missing = [name for name in promoted if _value_info_needs_inference(infos.get(name))]
+    inferred = inference_source._infer_value_infos(missing) if missing else {}
+
+    for name in promoted:
+        info = _build_value_info(name, infos.get(name), inferred.get(name))
+        if name not in existing_inputs:
+            graph.input.append(info)
+            existing_inputs.add(name)
+        if name in outputs:
+            for out in graph.output:
+                if out.name == name:
+                    out.CopyFrom(info)
+
+    kept_vi = [v for v in graph.value_info if v.name not in removed]
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+    for index in sorted(seen, reverse=True):
+        del graph.node[index]
+    ids = tuple(node_id for i, node_id in enumerate(ids) if i not in seen)
+    if _is_graph_ordered(graph):
+        count("sort_skips")
+    else:
+        ids = _toposort_graph(graph, ids)
+    return ids
+
+
+def _drop_outputs_proto(proto: onnx.ModelProto, names: Iterable[str]) -> None:
+    graph = proto.graph
+    selected = set(names)
+    outputs = [value for value in graph.output if value.name not in selected]
+    if not outputs:
+        raise EditApplicationError("cannot drop every graph output")
+    missing = selected.difference(value.name for value in graph.output)
+    if missing:
+        raise EditApplicationError(f"unknown graph output(s): {', '.join(sorted(missing))}")
+    del graph.output[:]
+    graph.output.extend(outputs)
+
+
+def _drop_inputs_proto(proto: onnx.ModelProto, names: Iterable[str]) -> None:
+    graph = proto.graph
+    selected = set(names)
+    if not selected <= set(unused_graph_resources(graph, "input")):
+        raise EditApplicationError("can only drop unused graph inputs")
+    remaining = [value for value in graph.input if value.name not in selected]
+    del graph.input[:]
+    graph.input.extend(remaining)
+
+
+def _drop_initializers_proto(proto: onnx.ModelProto, names: Iterable[str]) -> None:
+    graph = proto.graph
+    selected = set(names)
+    if not selected <= set(unused_graph_resources(graph, "initializer")):
+        raise EditApplicationError("can only drop unused initializers")
+    remaining = [tensor for tensor in graph.initializer if tensor.name not in selected]
+    del graph.initializer[:]
+    graph.initializer.extend(remaining)
+
+
+def _fast_drop_initializers(model: OnnxModel, names: Iterable[str]) -> OnnxModel:
+    """Drop unused initializers without copying the discarded weight payloads."""
+    from onnx_reduce.model.adapter import OnnxModel
+
+    selected = set(names)
+    if not selected <= set(model.unused_initializer_names()):
+        raise EditApplicationError("can only drop unused initializers")
+    source = model._snapshot
+    with measure("clone"):
+        graph = _copy_except(source.graph, {"initializer"})
+        graph.initializer.extend(t for t in source.graph.initializer if t.name not in selected)
+        proto = _copy_except(source, {"graph"})
+        proto.graph.CopyFrom(graph)
+    return OnnxModel._from_snapshot(proto, model.node_ids)
+
+
+def _apply_proto_edit(proto: onnx.ModelProto, edit, ids: tuple[int, ...], inference_source):
+    if isinstance(edit, DeleteNodes):
+        return _delete_nodes_proto(proto, edit.indices, ids, inference_source=inference_source)
+    if isinstance(edit, DropOutputs):
+        _drop_outputs_proto(proto, edit.names)
+        return ids
+    if isinstance(edit, DropInputs):
+        _drop_inputs_proto(proto, edit.names)
+        return ids
+    if isinstance(edit, DropInitializers):
+        _drop_initializers_proto(proto, edit.names)
+        return ids
     if isinstance(edit, ResizeOperator):
         from onnx_reduce.model.operations.local_tensors import resize_operator
 
         resize_operator(proto, edit)
-    elif isinstance(edit, ShrinkDimension):
+        return ids
+    if isinstance(edit, ShrinkDimension):
         from onnx_reduce.model.operations.tensors import shrink_dimension
 
         shrink_dimension(proto, edit.old, edit.new)
-    elif isinstance(edit, (DeleteSubgraphNodes, CleanupGraph)):
+        return ids
+    if isinstance(edit, (DeleteSubgraphNodes, CleanupGraph)):
         from onnx_reduce.model.operations.graphs import apply_graph_edit
 
         apply_graph_edit(proto, edit)
-    else:
+        return ids
+    if isinstance(edit, (BypassNode, DropNodeAttribute)):
         from onnx_reduce.model.operations.rewrites import apply_rewrite
 
         apply_rewrite(proto, edit)
-    if isinstance(edit, BypassNode) and not edit.graph_path:
-        ids = ids[: edit.index] + ids[edit.index + 1 :]
-    return ids
+        if isinstance(edit, BypassNode) and not edit.graph_path:
+            ids = ids[: edit.index] + ids[edit.index + 1 :]
+        return ids
+    raise EditApplicationError(f"unsupported edit: {type(edit).__name__}")
 
 
 @measured("clone_and_edit")
@@ -70,185 +270,39 @@ def apply_candidate(model: OnnxModel, candidate: Candidate) -> OnnxModel:
 
     if candidate.base_digest is not None and candidate.base_digest != model.canonical_hash():
         raise EditApplicationError("candidate base digest does not match the model")
-    if not candidate.edits:
+    edits = candidate.edits
+    if not edits:
         return model.copy()
-    if len(candidate.edits) == 1 and isinstance(candidate.edits[0], ExtractNodes):
-        return _extract(model, candidate.edits[0])
-    if (
-        model.edit_options.mode == "auto"
-        and len(candidate.edits) == 1
-        and isinstance(candidate.edits[0], DeleteNodes)
-    ):
-        fast = model._try_fast_delete_nodes(candidate.edits[0].indices)
-        if fast is not None:
-            return fast
+    if len(edits) == 1 and isinstance(edits[0], ExtractNodes):
+        return _extract(model, edits[0])
+    if len(edits) == 1 and isinstance(edits[0], DropInitializers):
+        return _fast_drop_initializers(model, edits[0].names)
 
     result: OnnxModel = model
-    owned = False
-    edits = candidate.edits
     edit_index = 0
     while edit_index < len(edits):
         edit = edits[edit_index]
         if isinstance(edit, ExtractNodes):
             result = _extract(result, edit)
-            owned = True
             edit_index += 1
-        elif isinstance(edit, _PROTO_EDITS):
-            # Coalesce consecutive protobuf edits onto a single copied ModelProto
-            # to avoid cloning IR or paying per-step ir.to_proto/ir.from_proto.
+            continue
+        # Coalesce consecutive in-place protobuf edits onto a single copied ModelProto.
+        with measure("clone"):
             proto = result.to_proto()
-            ids = result.node_ids
-            while edit_index < len(edits) and isinstance(edits[edit_index], _PROTO_EDITS):
-                ids = _apply_proto_edit(proto, edits[edit_index], ids)
-                edit_index += 1
-            result = OnnxModel._from_snapshot(proto, ids, edit_options=model.edit_options)
-            owned = True
-        else:
-            if not owned:
-                result = result.copy()
-                owned = True
-            if isinstance(edit, DeleteNodes):
-                result._delete_nodes(
-                    edit.indices, inference_source=model if edit_index == 0 else result
-                )
-            elif isinstance(edit, DropOutputs):
-                result._drop_outputs(edit.names)
-            elif isinstance(edit, DropInputs):
-                result._drop_inputs(edit.names)
-            elif isinstance(edit, DropInitializers):
-                result._drop_initializers(edit.names)
-            else:
-                raise EditApplicationError(f"unsupported edit: {type(edit).__name__}")
+        ids = result.node_ids
+        step = 0
+        while edit_index < len(edits) and not isinstance(edits[edit_index], ExtractNodes):
+            source = result if step == 0 else OnnxModel._from_snapshot(proto, ids)
+            ids = _apply_proto_edit(proto, edits[edit_index], ids, source)
             edit_index += 1
-            # An intermediate edit may have acquired a serialized snapshot for
-            # inference. Subsequent edits must never see that stale snapshot.
-            invalidate_derived(result)
+            step += 1
+        result = OnnxModel._from_snapshot(proto, ids)
     return result
 
 
-def _extract(model, edit):
+def _extract(model: OnnxModel, edit: ExtractNodes) -> OnnxModel:
     from onnx_reduce.model.adapter import OnnxModel
     from onnx_reduce.model.operations.extraction import extract_nodes
 
     proto, ids = extract_nodes(model, edit)
-    return OnnxModel._from_snapshot(proto, ids, edit_options=model.edit_options)
-
-
-def _delete_nodes(model: OnnxModel, indices: Iterable[int], *, inference_source: OnnxModel) -> None:
-    """Delete main-graph nodes and promote still-used boundary outputs to graph inputs."""
-
-    graph = model._model.graph
-    # 1. Resolve indices in current main-graph order and deduplicate selections.
-    nodes = list(graph)
-    selected = []
-    selected_ids: set[int] = set()
-    for index in indices:
-        if index < 0 or index >= len(nodes):
-            raise EditApplicationError(f"node index {index} is out of range")
-        node = nodes[index]
-        if id(node) not in selected_ids:
-            selected_ids.add(id(node))
-            selected.append(node)
-    if not selected:
-        return
-
-    # 2. Include attribute-subgraph nodes whose input references must also be detached.
-    detached_nodes = list(selected)
-
-    def include_nested(node):
-        for nested in model._nested_graphs(node):
-            for child in nested:
-                selected_ids.add(id(child))
-                detached_nodes.append(child)
-                include_nested(child)
-
-    for node in selected:
-        include_nested(node)
-
-    # 3. Find boundary outputs still needed outside the deleted region.
-    promoted_values: list[ir.Value] = []
-    for node in selected:
-        for value in node.outputs:
-            if value is None:
-                continue
-            has_external_consumer = any(
-                id(usage.node) not in selected_ids for usage in value.uses()
-            )
-            if has_external_consumer or value.is_graph_output():
-                promoted_values.append(value)
-
-    # 4. Infer missing information before detaching, then replace boundaries with inputs.
-    inferred_types = inference_source._infer_value_types(
-        value for value in promoted_values if value.type is None or value.shape is None
-    )
-    # Remove use-def edges from deleted attribute graphs too. Otherwise
-    # captured inputs/weights retain ghost consumers until another clone.
-    for node in detached_nodes:
-        for input_index, input_value in enumerate(node.inputs):
-            if input_value is not None:
-                node.replace_input_with(input_index, None)
-    for promoted, value in enumerate(promoted_values):
-        inferred = inferred_types.get(value.name, value)
-        replacement = ir.Value(
-            name=value.name or f"onnx_reduce_promoted_{promoted}",
-            type=inferred.type,
-            shape=inferred.shape,
-            doc_string=value.doc_string,
-        )
-        value.replace_all_uses_with(replacement, replace_graph_outputs=True)
-        graph.inputs.append(replacement)
-    # 5. Remove nodes and restore topological order; leave input/weight cleanup separate.
-    graph.remove(selected)
-    if model.edit_options.mode == "auto" and model._graph_ordered(graph):
-        count("sort_skips")
-    else:
-        graph.sort()
-    model._refresh_node_indices()
-
-
-def _graph_ordered(model_type, graph):
-    available = set(graph.inputs) | set(graph.initializers.values())
-    for node in graph:
-        if any(True for _ in model_type._nested_graphs(node)):
-            return False
-        if any(value not in available for value in node.inputs if value is not None):
-            return False
-        available.update(node.outputs)
-    return True
-
-
-def _drop_outputs(model: OnnxModel, names: Iterable[str]) -> None:
-    """Drop named graph outputs, keeping at least one and preserving producer nodes."""
-
-    graph = model._model.graph
-    selected = set(names)
-    outputs = [value for value in graph.outputs if value.name not in selected]
-    if not outputs:
-        raise EditApplicationError("cannot drop every graph output")
-    missing = selected.difference(value.name for value in graph.outputs)
-    if missing:
-        raise EditApplicationError(f"unknown graph output(s): {', '.join(sorted(missing))}")
-    graph.outputs.clear()
-    graph.outputs.extend(outputs)
-
-
-def _drop_inputs(model: OnnxModel, names: Iterable[str]) -> None:
-    """Drop named graph inputs only if they are unused."""
-
-    selected = set(names)
-    if not selected <= set(model.unused_input_names()):
-        raise EditApplicationError("can only drop unused graph inputs")
-    graph = model._model.graph
-    remaining = [value for value in graph.inputs if value.name not in selected]
-    graph.inputs.clear()
-    graph.inputs.extend(remaining)
-
-
-def _drop_initializers(model: OnnxModel, names: Iterable[str]) -> None:
-    """Drop named initializers only if they are unused."""
-
-    selected = set(names)
-    if not selected <= set(model.unused_initializer_names()):
-        raise EditApplicationError("can only drop unused initializers")
-    for name in selected:
-        del model._model.graph.initializers[name]
+    return OnnxModel._from_snapshot(proto, ids)

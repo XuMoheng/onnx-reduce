@@ -118,38 +118,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     experiments = parser.add_argument_group("experimental comparisons")
     experiments.add_argument(
-        "--model-edit-mode",
-        choices=("ir", "auto"),
-        default="ir",
-        help="candidate editing (auto enables conservative protobuf edits)",
-    )
-    experiments.add_argument(
         "--search-policy",
         choices=("restart", "cursor"),
         default="restart",
         help="staged heuristic continuation policy",
     )
     experiments.add_argument(
-        "--history-order",
-        choices=("off", "defer"),
-        default="off",
-        help="staged cursor: defer old rejections without skipping them",
-    )
-    experiments.add_argument(
-        "--direction-order",
-        choices=("fixed", "adaptive"),
-        default="fixed",
-        help="staged cursor: region delete/keep ordering",
-    )
-    experiments.add_argument(
         "--no-validation-cache",
         action="store_true",
-        help="disable checker/domain metadata caches for comparisons",
-    )
-    experiments.add_argument(
-        "--no-checkpoint-reuse",
-        action="store_true",
-        help="rewrite checkpoints, for storage comparisons",
+        help="disable checker metadata cache for comparisons",
     )
     parser.add_argument(
         "--performance", action="store_true", help="collect stage timings and resource counters"
@@ -223,11 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 signature_regex=args.signature_regex,
             ),
             experiments=ExperimentConfig(
-                model_edit_mode=args.model_edit_mode,
                 search_policy=args.search_policy,
-                history_order=args.history_order,
-                direction_order=args.direction_order,
-                checkpoint_reuse=not args.no_checkpoint_reuse,
                 validation_cache_enabled=not args.no_validation_cache,
             ),
         )

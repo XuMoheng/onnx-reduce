@@ -135,11 +135,11 @@ def main():
         scenarios = [(case, budget) for case, budget in scenarios if case in selected]
     for case, budget in scenarios:
         combinations = (
-            (("staged", "ir", True), ("staged", "auto", False))
+            (("staged", True), ("staged", False))
             if args.experimental_only
-            else itertools.product(("legacy", "stateful", "staged"), ("ir", "auto"), (True, False))
+            else itertools.product(("legacy", "stateful", "staged"), (True, False))
         )
-        for scheduler, edit_mode, cache in combinations:
+        for scheduler, cache in combinations:
             if args.experimental_only and budget == "time":
                 continue
             # Time measurements focus on standard caching; cache-off behavior
@@ -148,7 +148,6 @@ def main():
                 continue
             config = {
                 "scheduler": scheduler,
-                "model_edit_mode": edit_mode,
                 "cache_enabled": cache,
                 "combination_limit": 16,
                 "collect_performance": True,
@@ -158,9 +157,6 @@ def main():
             if args.experimental_only:
                 config.update(
                     search_policy="cursor",
-                    history_order="defer",
-                    direction_order="adaptive",
-                    checkpoint_reuse=False,
                     validation_cache_enabled=False,
                 )
             samples = []
@@ -170,11 +166,7 @@ def main():
                     list(sources) if (len(results) + repeat) % 2 == 0 else list(reversed(sources))
                 )
                 for label in order:
-                    directory = (
-                        args.out
-                        / f"{case}-{budget}-{scheduler}-{edit_mode}-{cache}-{repeat}"
-                        / label
-                    )
+                    directory = args.out / f"{case}-{budget}-{scheduler}-{cache}-{repeat}" / label
                     directory.mkdir(parents=True, exist_ok=True)
                     request = {
                         "source": str(sources[label]),
@@ -206,7 +198,7 @@ def main():
                     raise AssertionError(f"decision regression: {directory.parent}")
                 samples.append(pair)
             results.append({"case": case, "budget": budget, "config": config, "samples": samples})
-            print(f"{len(results)} {case}/{budget}/{scheduler}/{edit_mode}/{cache}", flush=True)
+            print(f"{len(results)} {case}/{budget}/{scheduler}/{cache}", flush=True)
     summary = {
         "condition_source": "simulated",
         "sources": {key: str(value) for key, value in sources.items()},
@@ -220,7 +212,6 @@ def main():
             {
                 "case": row["case"],
                 "scheduler": row["config"]["scheduler"],
-                "edit_mode": row["config"]["model_edit_mode"],
                 **{
                     label: {
                         "median_final_nodes": statistics.median(

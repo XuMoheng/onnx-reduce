@@ -47,8 +47,8 @@ def _static_shape(info) -> np.ndarray | None:
     return np.array([d.dim_value for d in dims], dtype=np.int64)
 
 
-def constant_shapes(model, names):
-    """Return known int64 shape vectors; unsupported expressions remain unknown."""
+def constant_shapes(model, names, *, allow_scalars: bool = False):
+    """Return known bounded constant tensors; unsupported expressions remain unknown."""
     graph = model._snapshot.graph
     view = model._extraction_view
     inputs = {value.name for value in graph.input}
@@ -172,6 +172,10 @@ def constant_shapes(model, names):
     tensors = {}
     for name in names:
         result = evaluate(name, set())
-        if result is not None and result.dtype == np.int64 and result.ndim == 1:
+        if result is None:
+            continue
+        if result.dtype == np.int64 and result.ndim == 1:
+            tensors[name] = numpy_helper.from_array(result, name)
+        elif allow_scalars and result.dtype.kind in "ib" and result.ndim <= 1:
             tensors[name] = numpy_helper.from_array(result, name)
     return tensors

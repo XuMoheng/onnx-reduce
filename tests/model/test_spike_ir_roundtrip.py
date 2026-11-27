@@ -1,9 +1,8 @@
-"""Spike 1/2: freeze the IR and validity semantics with executable evidence."""
+"""Model roundtrip, external data and custom domain checker semantics."""
 
 from __future__ import annotations
 
 import onnx
-from onnxscript import ir
 
 from onnx_reduce.model import OnnxModel
 from tests.helpers import control_flow_model, custom_domain_model, external_data_model, qdq_model
@@ -13,10 +12,10 @@ def roundtrip(proto: onnx.ModelProto, tmp_path, name: str):
     path = tmp_path / name
     onnx.checker.check_model(proto)
     onnx.save_model(proto, path)
-    model = ir.load(path)
-    converted = ir.to_proto(model)
+    model = OnnxModel.load(path)
+    converted = model.to_proto()
     onnx.checker.check_model(converted, full_check=True)
-    return OnnxModel(model), converted
+    return model, converted
 
 
 def test_control_flow_roundtrip_preserves_graph_and_subgraph(tmp_path):

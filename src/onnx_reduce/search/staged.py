@@ -8,7 +8,7 @@ from onnx_reduce.edits import DeleteNodes
 from onnx_reduce.passes.base import CursorPass, NodeSearchPass, StagedPass
 from onnx_reduce.performance import measure, measured, timed_candidates
 from onnx_reduce.search.coverage import REGION_SCOPE, Finalizer
-from onnx_reduce.search.cursors import RejectionOrder, RemovalCursor
+from onnx_reduce.search.cursors import RemovalCursor
 from onnx_reduce.search.progress import StageProgress
 from onnx_reduce.search.regions import graph_regions, region_choices
 from onnx_reduce.search.rotation import PassRotation
@@ -33,15 +33,10 @@ class StagedScheduler:
         goal="complete",
         finalize_only=False,
         search_policy="restart",
-        history_order="off",
-        direction_order="fixed",
     ):
         self._state = SearchState(passes, model)
         self.goal = goal
         self.search_policy = search_policy
-        self.direction_order = direction_order
-        self.history_order = history_order
-        self._history = RejectionOrder() if history_order == "defer" else None
         if (
             search_policy == "cursor"
             and any(
@@ -53,7 +48,6 @@ class StagedScheduler:
             raise ValueError("cursor node editing requires node_ids and id_to_index on the model")
         self._fine_cursors = {}
         self._region_anchor = None
-        self._direction_stats = {"delete": [0, 0], "keep": [0, 0]}
         self._current_model = model
         self._node_passes = [i for i, item in enumerate(passes) if isinstance(item, NodeSearchPass)]
         if self._node_passes and not isinstance(model, NodeSearchModel):
@@ -75,7 +69,11 @@ class StagedScheduler:
 
     @property
     def allows_check_lookahead(self):
-        return self._finalizer is not None
+        return self._finalizer is not None or (
+            self.stage == "regions"
+            and not self._cleanup_pending
+            and self._progress.without_accept + 1 < self.no_progress_limit
+        )
 
     def _one_pass(self, model, stage, index):
         reduction_pass = self._state.passes[index]
@@ -151,13 +149,6 @@ class StagedScheduler:
         )
 
     def _generate(self, model):
-        attempts = self._generate_raw(model)
-        if self._history is not None:
-            yield from self._history.order(attempts, model)
-        else:
-            yield from attempts
-
-    def _generate_raw(self, model):
         stage = self.stage
         if stage == "regions":
             if self._node_passes:
@@ -168,29 +159,9 @@ class StagedScheduler:
                     regions = tuple(
                         sorted(regions, key=lambda r: self._region_anchor not in r.node_ids)
                     )
-                choices = region_choices(model, regions, include_extract=True)
-                if self.direction_order == "adaptive":
-                    from onnx_reduce.search.regions import NodeRegion
-
-                    delete, keep = (self._direction_stats[d] for d in ("delete", "keep"))
-                    preferred = (
-                        "keep"
-                        if (keep[0] + 1) * (delete[1] + 1) > (delete[0] + 1) * (keep[1] + 1)
-                        else "delete"
-                    )
-                    directions = (preferred, "delete" if preferred == "keep" else "keep", "extract")
-                    choices = (
-                        (candidate, direction, region)
-                        for region in regions
-                        for direction in directions
-                        if (
-                            candidate := NodeRegion(region.node_ids).candidate(
-                                model, direction, self._state.base_digest
-                            )
-                        )
-                        is not None
-                    )
-                for candidate, direction, region in choices:
+                for candidate, direction, region in region_choices(
+                    model, regions, include_extract=True
+                ):
                     yield self._state.attempt(
                         candidate,
                         index,
@@ -235,9 +206,6 @@ class StagedScheduler:
             ):
                 reason = "plateau"
             self._progress.advance(reason)
-            if self._history is not None:
-                self._history.pending.clear()
-            self._direction_stats = {"delete": [0, 0], "keep": [0, 0]}
             if self._progress.index >= 3:
                 self._fine_cursors.clear()
             self._iterator = None
@@ -272,26 +240,11 @@ class StagedScheduler:
         self._state.record(attempt, feedback)
         if self._finalizer is None:
             self._rotation.observe(attempt, feedback, len(self._state.passes), self.pass_quantum)
-            if self._history is not None:
-                self._history.observe(attempt, self._current_model, feedback)
-            if attempt.direction in self._direction_stats:
-                stats = self._direction_stats[attempt.direction]
-                stats[0] += feedback.status == "accepted"
-                stats[1] += feedback.failure_check_calls
-        if self._finalizer is not None:
+        else:
             self._finalizer.observe(feedback, accepted_model)
         if accepted_model is None:
             self._progress.rejected(attempt.stage)
             return
-        if self._history is not None:
-            # Undo lookahead for unexecuted fine attempts before discarding this
-            # version's generator; only immutable identities/cursor state survive.
-            restored = set()
-            for pending in self._history.pending:
-                if pending.cursor_key is not None and pending.cursor_key not in restored:
-                    self._fine_cursors[pending.cursor_key].restore(pending.cursor_state)
-                    restored.add(pending.cursor_key)
-            self._history.pending.clear()
         self._state.accept(accepted_model)
         self._rotation.accepted()
         for cursor in self._fine_cursors.values():
@@ -335,16 +288,6 @@ class StagedScheduler:
             "search_policy": self.search_policy,
             "cursor_scale_quantum": RemovalCursor.scale_quantum
             if self.search_policy == "cursor"
-            else None,
-            "direction_order": self.direction_order,
-            "history_order": self.history_order,
-            "history": {
-                "deferred": self._history.deferred,
-                "retried": self._history.retried,
-                "entries": len(self._history.cache),
-                "bytes": self._history.cache.byte_size,
-            }
-            if self._history
             else None,
             "stage": self.stage if self.goal == "complete" or self._progress.index < 3 else "done",
             "pass_quantum": self.pass_quantum,

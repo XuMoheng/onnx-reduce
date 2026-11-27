@@ -32,6 +32,12 @@ class _NodeSearch:
         if attempt is not None and attempt.scale is not None:
             self.size = attempt.scale
             self.preferred_direction = attempt.direction
+            if attempt.region_ids and self.ids:
+                positions = {node_id: i for i, node_id in enumerate(self.ids)}
+                valid = [positions[item] for item in attempt.region_ids if item in positions]
+                if valid:
+                    last = max(valid)
+                    self.anchor = self.ids[(last + 1) % len(self.ids)]
         if self.ids and self.anchor in self.ids:
             start = self.ids.index(self.anchor)
             self.anchor = next(
@@ -95,10 +101,7 @@ class StatefulScheduler:
     name = "stateful"
     stop_reason = "fixed_point"
     phase_quantum = 8
-
-    @property
-    def allows_check_lookahead(self):
-        return self._mode == "coverage"
+    allows_check_lookahead = True
 
     def __init__(self, passes: Sequence[ReductionPass], model: ModelAdapter):
         self._state = SearchState(passes, model)
@@ -158,6 +161,7 @@ class StatefulScheduler:
                     self._advance()
                     continue
                 candidate, direction, size, ids = choice
+                self._used += 1
                 attempt = self._state.attempt(
                     candidate,
                     index,
@@ -165,6 +169,7 @@ class StatefulScheduler:
                     direction=direction,
                     scale=size,
                     region_ids=ids,
+                    cursor_state=(index, self._used),
                 )
             else:
                 if self._generators[index] is None:
@@ -177,8 +182,13 @@ class StatefulScheduler:
                     self._done[index] = True
                     self._advance()
                     continue
-                attempt = self._state.attempt(candidate, index, source="heuristic")
-            self._used += 1
+                self._used += 1
+                attempt = self._state.attempt(
+                    candidate,
+                    index,
+                    source="heuristic",
+                    cursor_state=(index, self._used),
+                )
             return attempt
         try:
             return next(self._coverage_iterator)
@@ -203,6 +213,8 @@ class StatefulScheduler:
         if self._mode == "coverage":
             self._phase = attempt.pass_index
             self._used = 1
+        elif attempt.cursor_state is not None:
+            self._phase, self._used = attempt.cursor_state
         self._mode = "heuristic"
 
     def coverage(self):

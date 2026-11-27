@@ -8,7 +8,7 @@ from onnx import TensorProto, helper, numpy_helper
 from onnx_reduce.edits import Candidate, DeleteNodes, ExtractNodes
 from onnx_reduce.model import OnnxModel
 from onnx_reduce.preparation import preparation_caches
-from onnx_reduce.types import EditApplicationError, EditOptions
+from onnx_reduce.types import EditApplicationError
 from tests.helpers import chain_model, tensor_value
 
 
@@ -16,9 +16,8 @@ def extract(model, indices):
     return model.apply_candidate(Candidate((ExtractNodes(indices),)))
 
 
-@pytest.mark.parametrize("mode", ["ir", "auto"])
-def test_fragment_is_live_typed_and_owned_with_stable_ids(mode):
-    source = OnnxModel.from_proto(chain_model(5, 2)).with_edit_options(EditOptions(mode))
+def test_fragment_is_live_typed_and_owned_with_stable_ids():
+    source = OnnxModel.from_proto(chain_model(5, 2))
     before = source.canonical_hash()
     with preparation_caches():
         fragment = extract(source, (2,))
@@ -28,7 +27,6 @@ def test_fragment_is_live_typed_and_owned_with_stable_ids(mode):
     assert fragment.op_types == ("Relu",)
     assert fragment.dead_node_indices() == ()
     assert fragment.validate().valid
-    assert fragment.edit_options.mode == mode
     assert source.canonical_hash() == before
     fragment.to_proto().graph.ClearField("node")
     assert fragment.node_count == 1
@@ -306,4 +304,43 @@ def test_interface_cannot_alias_node_output_to_unused_input_passthrough():
     with pytest.raises(EditApplicationError, match="redefine"):
         OnnxModel.from_proto(proto).apply_candidate(
             Candidate((ExtractNodes((0,), preserve_interface=True),))
+        )
+
+
+def test_promote_constants_materializes_small_concrete_inputs_and_skips_oversized():
+    proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Neg", ["x"], ["mid"]),
+                helper.make_node("Relu", ["mid"], ["y"]),
+            ],
+            "promote_const",
+            [tensor_value("x", TensorProto.FLOAT, [2, 3])],
+            [tensor_value("y", TensorProto.FLOAT, [2, 3])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    source = OnnxModel.from_proto(onnx.shape_inference.infer_shapes(proto))
+    fragment = source.apply_candidate(Candidate((ExtractNodes((1,), promote_constants=True),)))
+    assert fragment.validate().valid
+    assert fragment.op_types == ("Relu",)
+    assert fragment.input_names == ()
+    assert [t.name for t in fragment.to_proto().graph.initializer] == ["mid"]
+    assert list(fragment.to_proto().graph.initializer[0].dims) == [2, 3]
+
+    large = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Neg", ["x"], ["mid"]),
+                helper.make_node("Relu", ["mid"], ["y"]),
+            ],
+            "large_const",
+            [tensor_value("x", TensorProto.FLOAT, [16, 16])],
+            [tensor_value("y", TensorProto.FLOAT, [16, 16])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    with pytest.raises(EditApplicationError, match="no small concrete boundary inputs"):
+        OnnxModel.from_proto(onnx.shape_inference.infer_shapes(large)).apply_candidate(
+            Candidate((ExtractNodes((1,), promote_constants=True),))
         )

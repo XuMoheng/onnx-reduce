@@ -10,6 +10,26 @@ def is_coarse(size: int, total: int) -> bool:
     return size >= max(2, total // 4)
 
 
+def partition_sizes(count: int) -> tuple[int, ...]:
+    """Standard halving granularities from count // 2 down to 1."""
+    if count <= 0:
+        return ()
+    if count == 1:
+        return (1,)
+    sizes = []
+    size = count // 2
+    while size >= 1:
+        sizes.append(size)
+        size //= 2
+    return tuple(dict.fromkeys(sizes))
+
+
+def contiguous_partitions(count: int, size: int) -> Iterator[tuple[int, ...]]:
+    """Yield contiguous index chunks of at most ``size`` covering ``range(count)``."""
+    for start in range(0, count, size):
+        yield tuple(range(start, min(start + size, count)))
+
+
 def deletion_groups(items: tuple[T, ...], *, keep_one: bool = False) -> Iterator[tuple[T, ...]]:
     """Try the largest legal selection, then balanced partitions down to singletons.
 

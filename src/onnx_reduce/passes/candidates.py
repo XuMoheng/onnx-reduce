@@ -1,10 +1,14 @@
 """ONNX candidate rules: read model queries and produce ordered edit descriptions."""
 
 from dataclasses import replace
+from itertools import chain
+
+import onnx
 
 from onnx_reduce.edits import (
     BypassNode,
     Candidate,
+    CleanupGraph,
     DeleteSubgraphNodes,
     DropNodeAttribute,
     ResizeOperator,
@@ -47,6 +51,101 @@ def _node_candidates_for_graph(proto, graph, kind, *, versions=None, functions=N
         elif kind == "attributes":
             for name in optional_attributes(proto, node, versions=versions, functions=functions):
                 yield Candidate((DropNodeAttribute(index, name),))
+
+
+def _value_type_key(info):
+    if not info.type.HasField("tensor_type"):
+        return None
+    tensor = info.type.tensor_type
+    elem_type = tensor.elem_type or None
+    if tensor.HasField("shape"):
+        dims = tuple(
+            dim.dim_value if dim.HasField("dim_value") else dim.dim_param or None
+            for dim in tensor.shape.dim
+        )
+    else:
+        dims = None
+    return elem_type, dims
+
+
+def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
+    """Select one compatible dataflow bypass input per main-graph node for batching."""
+    graph = proto.graph
+    nodes = graph.node
+    if len(nodes) < 2:
+        return ()
+    types = {}
+    for info in chain(graph.input, graph.value_info, graph.output):
+        key = _value_type_key(info)
+        if key is not None:
+            types[info.name] = key
+    constants = {tensor.name for tensor in graph.initializer}
+    for tensor in graph.initializer:
+        types[tensor.name] = (tensor.data_type, tuple(tensor.dims))
+    for tensor in graph.sparse_initializer:
+        constants.add(tensor.values.name)
+        types[tensor.values.name] = (tensor.values.data_type, tuple(tensor.dims))
+    for node in nodes:
+        if node.domain in {"", "ai.onnx"} and node.op_type == "Constant" and len(node.output) == 1:
+            out = node.output[0]
+            if out:
+                constants.add(out)
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.type == onnx.AttributeProto.TENSOR:
+                        types[out] = (attr.t.data_type, tuple(attr.t.dims))
+                        break
+    outputs = {value.name for value in graph.output}
+    sites = []
+    for index, node in enumerate(nodes):
+        if len(node.output) != 1 or not node.output[0]:
+            continue
+        out = node.output[0]
+        out_type = types.get(out)
+        choices = []
+        for input_index, name in enumerate(node.input):
+            if not name or name == out or (out in outputs and name in outputs):
+                continue
+            inp_type = types.get(name)
+            shape_rank = 1
+            if out_type is not None and inp_type is not None:
+                if (
+                    out_type[0] is not None
+                    and inp_type[0] is not None
+                    and out_type[0] != inp_type[0]
+                ):
+                    continue
+                if out_type[1] is not None and inp_type[1] is not None:
+                    if out_type[1] != inp_type[1]:
+                        continue
+                    shape_rank = 0
+            choices.append((name in constants, shape_rank, input_index))
+        if choices:
+            sites.append((index, min(choices)[2]))
+    return tuple(sites)
+
+
+def bypass_batch_candidates(proto, *, sites=None):
+    """Coarse-to-fine batched bypasses (size >= 2) paired with graph cleanup."""
+    if sites is None:
+        sites = bypass_sites(proto)
+    if len(sites) < 2:
+        return
+    for chunk in deletion_groups(sites):
+        if len(chunk) < 2:
+            continue
+        yield Candidate((*(BypassNode(i, inp) for i, inp in reversed(chunk)), CleanupGraph()))
+
+
+def attribute_batch_candidates(proto, *, edits=None):
+    """Coarse-to-fine batched optional-attribute drops (size >= 2)."""
+    if edits is None:
+        edits = tuple(candidate.edits[0] for candidate in node_candidates(proto, "attributes"))
+    if len(edits) < 2:
+        return
+    for chunk in deletion_groups(edits):
+        if len(chunk) < 2:
+            continue
+        yield Candidate(chunk)
 
 
 def node_candidates(proto, kind):

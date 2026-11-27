@@ -24,6 +24,7 @@ class ExtractNodes:
     outputs: tuple[str, ...] | None = None
     preserve_interface: bool = False
     materialize_shapes: bool = False
+    promote_constants: bool = False
 
 
 @dataclass(frozen=True)

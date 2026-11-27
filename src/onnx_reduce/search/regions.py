@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from onnx_reduce.edits import Candidate, DeleteNodes, ExtractNodes
-from onnx_reduce.passes.delete_nodes import _granularities
+from onnx_reduce.passes.groups import partition_sizes
 from onnx_reduce.performance import measured
 from onnx_reduce.types import NodeSearchModel, RegionSearchModel
 
@@ -151,7 +151,7 @@ def graph_regions(model: NodeSearchModel, *, minimum_size: int = 1) -> tuple[Reg
                 key=ordering,
             )
         )
-    for size in _granularities(len(ids)):
+    for size in partition_sizes(len(ids)):
         result.extend(
             sorted(
                 (

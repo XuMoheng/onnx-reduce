@@ -141,6 +141,28 @@ class CandidateExecutor:
             self._cache_rejection(candidate, "edit_failed", reason=str(exc))
             evidence = {"reason": str(exc)}
             return finish("edit_failed")
+        # Fast-reject candidates strictly worse on primary structural objectives
+        # without triggering full ModelProto serialization.
+        if self.config.objective in {"nodes", "tensors"} and hasattr(candidate_model, "_snapshot"):
+            from onnx_reduce.model.validation import structural_cost
+
+            cand_nodes, cand_elems = structural_cost(candidate_model)
+            strictly_worse = (
+                (cand_nodes, cand_elems) > (base_cost.node_count, base_cost.tensor_elements)
+                if self.config.objective == "nodes"
+                else (cand_elems, cand_nodes) > (base_cost.tensor_elements, base_cost.node_count)
+            )
+            if strictly_worse:
+                approx_cost = ModelCost(
+                    node_count=cand_nodes,
+                    byte_size=base_cost.byte_size,
+                    tensor_elements=cand_elems,
+                )
+                sample("candidate_nodes", cand_nodes)
+                details = {"cost": asdict(approx_cost)}
+                self._cache_rejection(candidate, "not_cheaper", **details)
+                evidence = details
+                return finish("not_cheaper", approx_cost)
         candidate_cost = candidate_model.cost()
         sample("candidate_nodes", candidate_cost.node_count)
         sample("candidate_bytes", candidate_cost.byte_size)

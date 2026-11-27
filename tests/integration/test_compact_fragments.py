@@ -112,10 +112,9 @@ def test_compound_fragment_preserves_connected_chain_and_computes_correctly(pref
 
 
 @pytest.mark.parametrize("scheduler", ["legacy", "stateful", "staged"])
-@pytest.mark.parametrize("mode", ["ir", "auto"])
-def test_default_search_reaches_four_nodes_in_one_candidate_check(tmp_path, scheduler, mode):
+def test_default_search_reaches_four_nodes_in_one_candidate_check(tmp_path, scheduler):
     reduced, report = ReductionEngine(
-        config=EngineConfig(scheduler=scheduler, model_edit_mode=mode, max_candidate_check_calls=1)
+        config=EngineConfig(scheduler=scheduler, max_candidate_check_calls=1)
     ).run(branched_model(), ConnectedChainCheck(), tmp_path)
     assert reduced.op_types == ("Transpose", "MatMul", "Reshape", "ReduceSum")
     assert report.pass_stats["compact_fragments"].accepted == 1
@@ -356,3 +355,31 @@ def test_compact_fragments_handles_unrelated_control_flow_and_deep_bypass_trunca
     assert compacted.validate().valid
     assert compacted.node_count < deep_model.node_count
     assert compacted.node_count == 2  # boundary Neg + anchor ReduceSum
+
+
+def test_compact_fragments_compacts_same_shape_branched_rare_anchors():
+    nodes = []
+    inits = []
+    prev = "x"
+    for i in range(6):
+        op = "Sigmoid" if i in {1, 4} else "Relu"
+        nodes.append(h.make_node(op, [prev], [f"a{i}"]))
+        inits.append(nh.from_array(np.ones((2, 2), dtype="float32"), f"w{i}"))
+        nodes.append(h.make_node("Add", [f"a{i}", f"w{i}"], [f"v{i}"]))
+        prev = f"v{i}"
+    proto = h.make_model(
+        h.make_graph(
+            nodes,
+            "same_shape_branched",
+            [h.make_tensor_value_info("x", T.FLOAT, [2, 2])],
+            [h.make_tensor_value_info(prev, T.FLOAT, [2, 2])],
+            inits,
+        ),
+        opset_imports=[h.make_opsetid("", 17)],
+    )
+    model = OnnxModel.from_proto(onnx.shape_inference.infer_shapes(proto))
+    candidates = list(CompactFragmentsPass().generate(model))
+    assert candidates
+    compacted = model.apply_candidate(candidates[0])
+    assert compacted.validate("strict").valid
+    assert compacted.op_types == ("Sigmoid", "Sigmoid")

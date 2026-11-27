@@ -9,7 +9,6 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, replace
-from inspect import getattr_static
 from pathlib import Path
 
 from onnx_reduce.config import EngineConfig as EngineConfig
@@ -39,8 +38,6 @@ from onnx_reduce.search.stateful import StatefulScheduler
 from onnx_reduce.storage import write_json
 from onnx_reduce.types import (
     ArtifactValidationModel,
-    ConfigurableEditingModel,
-    EditOptions,
     ModelAdapter,
 )
 
@@ -98,13 +95,6 @@ class ReductionEngine:
         *,
         output_path: str | Path | None = None,
     ) -> tuple[ModelAdapter, ReductionReport]:
-        # Python 3.11's protocol check follows __getattr__. A forwarded editor
-        # can return the inner model and discard the adapter's capabilities.
-        # Require an explicit implementation, as protocol checks do on 3.12+.
-        if getattr_static(model, "with_edit_options", None) is not None and isinstance(
-            model, ConfigurableEditingModel
-        ):
-            model = model.with_edit_options(EditOptions(self.config.experiments.model_edit_mode))
         with (
             collect_performance(self.config.execution.collect_performance) as performance,
             preparation_caches(
@@ -179,8 +169,6 @@ class ReductionEngine:
                 goal=self.config.search.goal or "complete",
                 finalize_only=self.config.search.finalize_from is not None,
                 search_policy=self.config.experiments.search_policy,
-                history_order=self.config.experiments.history_order,
-                direction_order=self.config.experiments.direction_order,
             )
         else:
             scheduler_type = (
@@ -226,17 +214,10 @@ class ReductionEngine:
         )
         report.scheduler = scheduler.to_dict()
         current_model = model
-        checkpoint_artifacts = {} if self.config.experiments.checkpoint_reuse else None
+        checkpoint_artifacts: dict = {}
         report.optimizations = {
-            name: getattr(self.config.experiments, name)
-            for name in (
-                "model_edit_mode",
-                "search_policy",
-                "history_order",
-                "direction_order",
-                "checkpoint_reuse",
-                "validation_cache_enabled",
-            )
+            "search_policy": self.config.experiments.search_policy,
+            "validation_cache_enabled": self.config.experiments.validation_cache_enabled,
         }
         checkpoint(current_model, report, run_dir, started, checkpoint_artifacts)
         self.progress(f"initial model is interesting ({report.original.node_count} nodes)")

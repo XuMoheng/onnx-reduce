@@ -70,22 +70,12 @@ class CheckConfig:
 
 @dataclass(frozen=True)
 class ExperimentConfig:
-    model_edit_mode: str = "ir"
     search_policy: str = "restart"
-    history_order: str = "off"
-    direction_order: str = "fixed"
-    checkpoint_reuse: bool = True
     validation_cache_enabled: bool = True
 
     def __post_init__(self):
-        for name, options in (
-            ("model_edit_mode", {"ir", "auto"}),
-            ("search_policy", {"restart", "cursor"}),
-            ("history_order", {"off", "defer"}),
-            ("direction_order", {"fixed", "adaptive"}),
-        ):
-            if getattr(self, name) not in options:
-                raise ValueError(f"unknown {name}: {getattr(self, name)}")
+        if self.search_policy not in {"restart", "cursor"}:
+            raise ValueError(f"unknown search_policy: {self.search_policy}")
 
 
 _GROUPS = {
@@ -132,10 +122,6 @@ class EngineConfig:
             object.__setattr__(self, name, replace(value, **overrides) if overrides else value)
         if self.experiments.search_policy != "restart" and self.search.scheduler != "staged":
             raise ValueError("search_policy=cursor requires scheduler=staged")
-        if (
-            self.experiments.history_order != "off" or self.experiments.direction_order != "fixed"
-        ) and (self.search.scheduler != "staged" or self.experiments.search_policy != "cursor"):
-            raise ValueError("history/direction ordering requires staged search_policy=cursor")
 
     def __getattr__(self, name):
         # Compatibility for existing callers; no duplicated mutable configuration.

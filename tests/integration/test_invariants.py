@@ -9,7 +9,6 @@ from pathlib import Path
 import onnx
 import pytest
 from onnx import TensorProto, helper
-from onnxscript import ir
 
 from onnx_reduce.cli import main
 from onnx_reduce.edits import Candidate, DeleteNodes, DropInitializers, DropInputs
@@ -90,25 +89,19 @@ def test_retained_subgraphs_keep_shared_captures():
     assert reduced.tensor_index()["x"].consumers == (0,)
 
 
-def test_artifact_snapshot_is_shared_by_cost_hash_and_materialization(tmp_path, monkeypatch):
+def test_artifact_snapshot_is_shared_by_cost_hash_and_materialization(tmp_path):
+    from onnx_reduce.performance import collect_performance
+
     model = OnnxModel.from_proto(chain_model())
-    serialize_calls = 0
-    original = ir.to_proto
-
-    def to_proto(value):
-        nonlocal serialize_calls
-        serialize_calls += 1
-        return original(value)
-
-    monkeypatch.setattr(ir, "to_proto", to_proto)
-    cost = model.cost()
-    assert model.validate().valid
-    assert model.validate("structural").valid
-    digest = model.canonical_hash()
-    model.save(tmp_path / "saved.onnx")
-    artifact = model.materialize(tmp_path / "artifact.onnx")
+    with collect_performance(True) as stats:
+        cost = model.cost()
+        assert model.validate().valid
+        assert model.validate("structural").valid
+        digest = model.canonical_hash()
+        model.save(tmp_path / "saved.onnx")
+        artifact = model.materialize(tmp_path / "artifact.onnx")
     payload = artifact.model_path.read_bytes()
-    assert serialize_calls == 1
+    assert stats.stages["serialization"]["calls"] == 1
     assert hashlib.sha256(payload).hexdigest() == digest == artifact.digest
     assert len(payload) == cost.byte_size == artifact.total_bytes
     assert payload == (tmp_path / "saved.onnx").read_bytes()

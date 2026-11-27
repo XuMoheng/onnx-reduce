@@ -33,14 +33,12 @@ class LiveReluCheck:
 
 
 @pytest.mark.parametrize("scheduler", ["legacy", "stateful", "staged"])
-@pytest.mark.parametrize("mode", ["ir", "auto"])
 @pytest.mark.parametrize("cache", [True, False])
-def test_large_live_chain_reaches_one_node_with_bounded_checks(tmp_path, scheduler, mode, cache):
+def test_large_live_chain_reaches_one_node_with_bounded_checks(tmp_path, scheduler, cache):
     source = OnnxModel.from_proto(chain_model(1500, 1140))
     reduced, report = ReductionEngine(
         config=EngineConfig(
             scheduler=scheduler,
-            model_edit_mode=mode,
             cache_enabled=cache,
             max_candidate_check_calls=32,
         )
@@ -220,9 +218,8 @@ class StaticExpandCheck:
 
 
 @pytest.mark.parametrize("scheduler", ["legacy", "stateful", "staged"])
-@pytest.mark.parametrize("mode", ["ir", "auto"])
 @pytest.mark.parametrize("cache", [True, False])
-def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, scheduler, mode, cache):
+def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, scheduler, cache):
     source = OnnxModel.from_proto(dynamic_expand_model(prefix=252, tail=1312))
     assert source.node_count == 1573
     assert not source.to_proto().graph.value_info
@@ -230,7 +227,6 @@ def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, schedule
     reduced, report = ReductionEngine(
         config=EngineConfig(
             scheduler=scheduler,
-            model_edit_mode=mode,
             cache_enabled=cache,
             # Uncached final coverage executes repeated candidates again.
             max_candidate_check_calls=64 if cache else 128,
@@ -243,3 +239,156 @@ def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, schedule
     assert report.artifact_recheck["outcome"] == "interesting"
     assert not report.artifact_recheck["cache_hit"]
     assert source.node_count == 1573
+
+
+@pytest.mark.parametrize("scheduler", ["legacy", "stateful", "staged"])
+def test_interval_trimming_isolates_cross_midpoint_live_triggers(tmp_path, scheduler):
+    proto = chain_model(80, 20)
+    proto.graph.node[60].op_type = "Sigmoid"
+    source = OnnxModel.from_proto(proto)
+
+    class CrossMidpointLive:
+        def run(self, path):
+            graph = onnx.load(path).graph
+            producers = {name: node for node in graph.node for name in node.output if name}
+            pending = [v.name for v in graph.output]
+            seen = set()
+            ops = set()
+            while pending:
+                name = pending.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                node = producers.get(name)
+                if node is not None:
+                    ops.add(node.op_type)
+                    pending.extend(node.input)
+            return F.INTERESTING if {"Relu", "Sigmoid"} <= ops else F.NOT_INTERESTING
+
+    reduced, report = ReductionEngine(
+        [ProbeFragmentsPass(), ExtractNodesPass()],
+        config=EngineConfig(scheduler=scheduler, max_candidate_check_calls=64),
+    ).run(source, CrossMidpointLive(), tmp_path)
+    assert reduced.node_count == 41  # Exact topological interval [20..60].
+    assert reduced.op_types[0] == "Relu" and reduced.op_types[-1] == "Sigmoid"
+    assert reduced.validate().valid
+    assert report.artifact_recheck["outcome"] == "interesting"
+
+
+def test_causal_slice_and_pair_extraction_drops_unrelated_parallel_branches(tmp_path):
+    from onnx import TensorProto, helper
+
+    from tests.helpers import tensor_value
+
+    # Branch A: Relu -> Neg -> Sigmoid (3 nodes).
+    # Branch B: 12 unrelated Tanh nodes merged at the end by Add.
+    nodes = [
+        helper.make_node("Relu", ["x"], ["a0"]),
+        helper.make_node("Neg", ["a0"], ["a1"]),
+    ]
+    prev_b = "x"
+    for i in range(12):
+        nxt = f"b{i}"
+        nodes.append(helper.make_node("Tanh", [prev_b], [nxt]))
+        prev_b = nxt
+    nodes.append(helper.make_node("Sigmoid", ["a1"], ["a2"]))
+    nodes.append(helper.make_node("Add", ["a2", prev_b], ["y"]))
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "parallel_branches",
+            [tensor_value("x", TensorProto.FLOAT, [2])],
+            [tensor_value("y", TensorProto.FLOAT, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    source = OnnxModel.from_proto(onnx.shape_inference.infer_shapes(proto))
+
+    class ConnectedReluToSigmoid:
+        def run(self, path):
+            graph = onnx.load(path).graph
+            producers = {out: n for n in graph.node for out in n.output if out}
+            for out in graph.output:
+                node = producers.get(out.name)
+                if node is not None and node.op_type == "Sigmoid":
+                    mid = producers.get(node.input[0])
+                    if mid is not None and mid.op_type == "Neg":
+                        src = producers.get(mid.input[0])
+                        if src is not None and src.op_type == "Relu":
+                            return F.INTERESTING
+            return F.NOT_INTERESTING
+
+    # Initial model has Add at output; let's check reachability from any graph output.
+    class LiveConnectedChain:
+        def run(self, path):
+            graph = onnx.load(path).graph
+            producers = {out: n for n in graph.node for out in n.output if out}
+            pending = [v.name for v in graph.output]
+            seen = set()
+            while pending:
+                name = pending.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                node = producers.get(name)
+                if node is None:
+                    continue
+                if node.op_type == "Sigmoid":
+                    mid = producers.get(node.input[0])
+                    if mid is not None and mid.op_type == "Neg":
+                        src = producers.get(mid.input[0])
+                        if src is not None and src.op_type == "Relu":
+                            return F.INTERESTING
+                pending.extend(node.input)
+            return F.NOT_INTERESTING
+
+    reduced, report = ReductionEngine(
+        [ExtractNodesPass()],
+        config=EngineConfig(max_candidate_check_calls=40),
+    ).run(source, LiveConnectedChain(), tmp_path)
+    assert reduced.op_types == ("Relu", "Neg", "Sigmoid")
+    assert reduced.validate().valid
+    assert report.artifact_recheck["outcome"] == "interesting"
+
+
+def test_promote_constants_variant_isolates_constant_folding_witness(tmp_path):
+    from onnx import TensorProto, helper
+
+    from tests.helpers import tensor_value
+
+    proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Identity", ["x"], ["v0"]),
+                helper.make_node("Neg", ["v0"], ["v1"]),
+                helper.make_node("Relu", ["v1"], ["y"]),
+            ],
+            "const_fold",
+            [tensor_value("x", TensorProto.FLOAT, [2, 2])],
+            [tensor_value("y", TensorProto.FLOAT, [2, 2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    source = OnnxModel.from_proto(onnx.shape_inference.infer_shapes(proto))
+
+    class NeedsConstantOrNegInput:
+        def run(self, path):
+            graph = onnx.load(path).graph
+            inits = {t.name for t in graph.initializer}
+            producers = {out: n for n in graph.node for out in n.output if out}
+            for node in graph.node:
+                if node.op_type == "Relu":
+                    inp = node.input[0]
+                    if inp in inits or (inp in producers and producers[inp].op_type == "Neg"):
+                        return F.INTERESTING
+            return F.NOT_INTERESTING
+
+    reduced, report = ReductionEngine(
+        [ExtractNodesPass()],
+        config=EngineConfig(max_candidate_check_calls=32),
+    ).run(source, NeedsConstantOrNegInput(), tmp_path)
+    assert reduced.op_types == ("Relu",)
+    assert reduced.input_names == ()
+    assert len(reduced.to_proto().graph.initializer) == 1
+    assert reduced.validate().valid
+    assert report.artifact_recheck["outcome"] == "interesting"

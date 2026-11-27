@@ -7,13 +7,12 @@ from onnx import TensorProto, helper, numpy_helper
 from onnx_reduce.edits import Candidate, ExtractNodes
 from onnx_reduce.model import OnnxModel
 from onnx_reduce.model.operations.constant_shapes import constant_shapes
-from onnx_reduce.types import EditApplicationError, EditOptions
+from onnx_reduce.types import EditApplicationError
 from tests.helpers import dynamic_expand_model, tensor_value
 
 
-@pytest.mark.parametrize("mode", ["ir", "auto"])
-def test_constant_shape_extraction_keeps_values_and_infers_output(mode):
-    source = OnnxModel.from_proto(dynamic_expand_model()).with_edit_options(EditOptions(mode))
+def test_constant_shape_extraction_keeps_values_and_infers_output():
+    source = OnnxModel.from_proto(dynamic_expand_model())
     before = source.canonical_hash()
     ordinary = source.apply_candidate(Candidate((ExtractNodes((8,)),)))
     assert ordinary.validate().valid
@@ -38,7 +37,6 @@ def test_constant_shape_extraction_keeps_values_and_infers_output(mode):
         32,
         32,
     ]
-    assert fragment.edit_options.mode == mode
     assert source.canonical_hash() == before
     assert not source.to_proto().graph.value_info
 

@@ -191,3 +191,20 @@ def test_parallel_acceptance_cancels_stale_subprocesses_immediately(tmp_path):
     # Discarded candidate file should have been cleaned up.
     candidates = list((Path(report.work_directory) / "candidates").glob("*/model.onnx"))
     assert len(candidates) <= 1
+
+
+def test_stateful_parallel_lookahead_overlaps_heuristic_checks_deterministically(tmp_path):
+    reports = {}
+    for workers in (1, 2):
+        _, reports[workers] = ReductionEngine(
+            [TwoEdits()],
+            config=EngineConfig(scheduler="stateful", check_workers=workers),
+        ).run(
+            OnnxModel.from_proto(chain_model(4)),
+            OrderedResults(concurrent=workers == 2),
+            tmp_path / str(workers),
+        )
+    assert reports[2].final_hash == reports[1].final_hash
+    assert reports[2].minimality == reports[1].minimality
+    assert reports[2].minimality["status"] == "pass_fixed_point"
+    assert reports[2].optimizations["discarded_check_calls"] == 1

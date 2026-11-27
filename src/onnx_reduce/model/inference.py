@@ -6,7 +6,6 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import onnx
-from onnxscript import ir
 
 from onnx_reduce.performance import count, measured
 from onnx_reduce.preparation import current_preparation, metadata_key
@@ -15,11 +14,11 @@ if TYPE_CHECKING:
     from onnx_reduce.model.adapter import OnnxModel
 
 
-def _infer_value_types(model: OnnxModel, values: Iterable[ir.Value]) -> dict[str, ir.Value]:
-    """Infer types and shapes for main-graph promotions; return an empty mapping on failure."""
+def _infer_value_infos(model: OnnxModel, names: Iterable[str]) -> dict[str, onnx.ValueInfoProto]:
+    """Infer types and shapes for main-graph values; return an empty mapping on failure."""
 
-    missing = [value for value in values if value.name]
-    if not missing:
+    wanted = {name for name in names if name}
+    if not wanted:
         return {}
     caches = current_preparation()
     key = metadata_key("shape", model.canonical_hash()) if caches is not None else None
@@ -30,24 +29,16 @@ def _infer_value_types(model: OnnxModel, values: Iterable[ir.Value]) -> dict[str
             caches.shapes.put(key, summary)
     # Empty bytes are a cached failure, distinct from a cache miss (None).
     graph = onnx.GraphProto.FromString(summary)
-    wanted = {value.name for value in missing}
-    return {
-        value.name: ir.serde.deserialize_value_info_proto(value, None)
-        for value in graph.value_info
-        if value.name in wanted
-    }
+    return {value.name: value for value in graph.value_info if value.name in wanted}
 
 
 @measured("shape_inference")
 def _infer_type_summary(model: OnnxModel) -> bytes:
-    """Retain only main-graph names and types, without weights or IR references."""
+    """Retain only main-graph names and types, without weights or node payloads."""
 
     try:
         inferred_proto = onnx.shape_inference.infer_shapes(model._payload)
         graph = inferred_proto.graph
-        # Match IR import semantics, including main-graph outputs whose types
-        # come from graph.output instead of intermediate value_info, without
-        # paying for a full ir.from_proto() round-trip of the whole model.
         by_name: dict[str, onnx.ValueInfoProto] = {}
         for info in graph.value_info:
             if info.name:

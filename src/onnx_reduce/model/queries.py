@@ -1,17 +1,14 @@
-"""Read-only IR graph queries and connection summaries."""
+"""Read-only ONNX graph queries and connection summaries over ModelProto."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import onnx
 
-from onnx_reduce.types import (
-    RegionGraph,
-    RegionValue,
-)
+from onnx_reduce.types import RegionGraph, RegionValue
 
 if TYPE_CHECKING:
     from onnx_reduce.model.adapter import OnnxModel
@@ -19,11 +16,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TensorLinks:
-    """Summarize a main-graph value's links; the IR owns the actual connections."""
+    """Summarize a main-graph value's links."""
 
-    # ==========================================
-    # Attributes: populated by tensor_index(), with no graph edits
-    # ==========================================
     producer: int | None  # Main-graph producer index, or None if there is no producer
     consumers: tuple[int, ...]  # Main-graph consumer indices
     is_graph_input: bool
@@ -42,10 +36,52 @@ class ExtractionView:
     sparse_weights: dict[str, onnx.SparseTensorProto]
 
 
+def graph_captures(graph: onnx.GraphProto) -> set[str]:
+    """Return outer value names captured by a nested attribute graph."""
+    local = {v.name for v in graph.input if v.name}
+    local.update(t.name for t in graph.initializer if t.name)
+    local.update(t.values.name for t in graph.sparse_initializer if t.values.name)
+    local.update(name for node in graph.node for name in node.output if name)
+    refs = {v.name for v in graph.output if v.name}
+    for node in graph.node:
+        refs.update(name for name in node.input if name)
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                refs.update(graph_captures(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for child in attr.graphs:
+                    refs.update(graph_captures(child))
+    return refs - local
+
+
+def node_proto_inputs(node: onnx.NodeProto):
+    """Yield direct inputs and outer captures of a main-graph NodeProto."""
+    for name in node.input:
+        if name:
+            yield name
+    for attr in node.attribute:
+        if attr.type == onnx.AttributeProto.GRAPH:
+            yield from graph_captures(attr.g)
+        elif attr.type == onnx.AttributeProto.GRAPHS:
+            for child in attr.graphs:
+                yield from graph_captures(child)
+
+
+def proto_infos(model: OnnxModel) -> dict[str, onnx.ValueInfoProto]:
+    graph = model._snapshot.graph
+    infos = {
+        v.name: onnx.helper.make_tensor_value_info(v.name, v.data_type, list(v.dims))
+        for v in graph.initializer
+        if v.name
+    }
+    infos.update({v.name: v for v in (*graph.input, *graph.value_info, *graph.output) if v.name})
+    return infos
+
+
 def extraction_view(model: OnnxModel) -> ExtractionView:
     graph = model._snapshot.graph
     links = model.tensor_index()
-    dependencies = [[] for _ in graph.node]
+    dependencies: list[list[str]] = [[] for _ in graph.node]
     for name, link in links.items():
         for index in link.consumers:
             dependencies[index].append(name)
@@ -81,64 +117,43 @@ def extraction_view(model: OnnxModel) -> ExtractionView:
 
 
 def tensor_index(model: OnnxModel) -> dict[str, TensorLinks]:
-    """Summarize main-graph value links and roles for inspection and tests."""
+    """Summarize main-graph value links and roles, including nested outer captures."""
 
-    if model._ir_model is None:
-        return model._proto_links()
-    graph = model._model.graph
+    graph = model._snapshot.graph
     links: dict[str, TensorLinks] = {}
-
-    def record(name: str) -> TensorLinks:
-        return links.setdefault(
-            name,
-            TensorLinks(
-                producer=None,
-                consumers=(),
-                is_graph_input=False,
-                is_graph_output=False,
-                is_initializer=False,
-            ),
+    producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
+    consumers: dict[str, set[int]] = {}
+    names = dict.fromkeys(v.name for v in graph.input if v.name)
+    inputs = set(names)
+    weights = {v.name for v in graph.initializer if v.name}
+    names.update(dict.fromkeys(weights))
+    for i, node in enumerate(graph.node):
+        deps = tuple(node_proto_inputs(node))
+        names.update(dict.fromkeys(name for name in (*node.output, *deps) if name))
+        for name in deps:
+            consumers.setdefault(name, set()).add(i)
+    outputs = {v.name for v in graph.output if v.name}
+    names.update(dict.fromkeys(v.name for v in graph.output if v.name))
+    for name in names:
+        links[name] = TensorLinks(
+            producers.get(name),
+            tuple(sorted(consumers.get(name, ()))),
+            name in inputs,
+            name in outputs,
+            name in weights,
         )
-
-    for value in graph.inputs:
-        if value.name:
-            links[value.name] = replace(record(value.name), is_graph_input=True)
-    for value in graph.initializers.values():
-        if value.name:
-            links[value.name] = replace(record(value.name), is_initializer=True)
-    for index, node in enumerate(graph):
-        for value in node.outputs:
-            if value is not None and value.name:
-                links[value.name] = replace(record(value.name), producer=index)
-        for value in model._node_dependencies(node):
-            # Captured values belong to their defining scope, even when a
-            # nested graph contains a local value with the same name.
-            if value.graph is not graph or not value.name:
-                continue
-            item = record(value.name)
-            links[value.name] = replace(
-                item,
-                consumers=tuple(sorted({*item.consumers, index})),
-            )
-    for value in graph.outputs:
-        if value.name:
-            links[value.name] = replace(record(value.name), is_graph_output=True)
     return links
 
 
 def _region_graph(model: OnnxModel) -> RegionGraph:
-    if model._ir_model is None:
-        return model._proto_region_graph()
-    graph = model._model.graph
-    links = {}
-    consumers = {}
+    graph = model._snapshot.graph
+    links = model.tensor_index()
+    names: dict[str, None] = {}
     modules = []
-    for node in graph:
-        node_id = model._node_ids[node]
-        # Explicit reducer metadata contract, never guessed from node names.
-        raw = node.metadata_props.get("onnx_reduce.module", "")
+    for node_id, node in zip(model.node_ids, graph.node, strict=True):
+        props = {p.key: p.value for p in node.metadata_props}
         try:
-            path = json.loads(raw)
+            path = json.loads(props.get("onnx_reduce.module", ""))
         except (ValueError, TypeError):
             path = None
         if (
@@ -147,26 +162,32 @@ def _region_graph(model: OnnxModel) -> RegionGraph:
             and all(isinstance(part, str) and 0 < len(part) <= 512 for part in path)
         ):
             modules.append((node_id, tuple(path)))
-        for value in node.outputs:
-            if value is not None:
-                links[id(value)] = value
-        for value in model._node_dependencies(node):
-            if value.graph is graph:
-                links[id(value)] = value
-                consumers.setdefault(id(value), set()).add(node_id)
-    for value in graph.outputs:
-        links[id(value)] = value
+        names.update(
+            dict.fromkeys(name for name in (*node.output, *node_proto_inputs(node)) if name)
+        )
+    names.update(dict.fromkeys(v.name for v in graph.output if v.name))
+
+    def complete(name: str) -> bool:
+        info = model._proto_infos.get(name)
+        return (
+            info is not None
+            and info.type.HasField("tensor_type")
+            and info.type.tensor_type.elem_type != 0
+            and info.type.tensor_type.HasField("shape")
+        )
+
     return RegionGraph(
         model.node_ids,
         tuple(modules),
         tuple(
             RegionValue(
-                model._node_ids.get(value.producer()),
-                tuple(sorted(consumers.get(key, ()), key=model.id_to_index.__getitem__)),
-                value.is_graph_output(),
-                value.type is not None and value.shape is not None,
+                model.node_ids[link.producer] if link.producer is not None else None,
+                tuple(model.node_ids[i] for i in link.consumers),
+                link.is_graph_output,
+                complete(name),
             )
-            for key, value in links.items()
+            for name in names
+            for link in (links[name],)
         ),
     )
 
@@ -179,47 +200,31 @@ def region_graph(model: OnnxModel) -> RegionGraph:
 def dead_node_indices(model: OnnxModel) -> tuple[int, ...]:
     """Return main-graph node indices outside the backward closure of all outputs."""
 
-    if model._ir_model is None:
-        return model._proto_dead()
-    # Use a stack to trace producers backward from every graph output.
-    needed_values = list(model._model.graph.outputs)
-    # Track object identities to distinguish same-named values in different scopes.
-    seen_values: set[int] = set()
-    needed_nodes: set[int] = set()
-    while needed_values:
-        value = needed_values.pop()
-        if id(value) in seen_values:
-            continue
-        seen_values.add(id(value))
-        producer = value.producer()
-        if producer is None or id(producer) in needed_nodes:
-            continue
-        needed_nodes.add(id(producer))
-        needed_values.extend(model._node_dependencies(producer))
-    return tuple(
-        index for index, node in enumerate(model._model.graph) if id(node) not in needed_nodes
-    )
+    graph = model._snapshot.graph
+    producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
+    pending = [v.name for v in graph.output if v.name]
+    live: set[int] = set()
+    while pending:
+        index = producers.get(pending.pop())
+        if index is not None and index not in live:
+            live.add(index)
+            pending.extend(node_proto_inputs(graph.node[index]))
+    return tuple(i for i in range(len(graph.node)) if i not in live)
+
+
+def unused_graph_resources(graph: onnx.GraphProto, kind: str) -> tuple[str, ...]:
+    used = {name for node in graph.node for name in node_proto_inputs(node)}
+    used.update(v.name for v in graph.output if v.name)
+    return tuple(v.name for v in getattr(graph, kind) if v.name not in used)
 
 
 def unused_input_names(model: OnnxModel) -> tuple[str, ...]:
     """Find graph inputs with no consumers that are not themselves graph outputs."""
 
-    if model._ir_model is None:
-        return model._proto_unused("input")
-    return tuple(
-        value.name
-        for value in model._model.graph.inputs
-        if not value.uses() and not value.is_graph_output()
-    )
+    return unused_graph_resources(model._snapshot.graph, "input")
 
 
 def unused_initializer_names(model: OnnxModel) -> tuple[str, ...]:
     """Find initializers with no consumers that are not themselves graph outputs."""
 
-    if model._ir_model is None:
-        return model._proto_unused("initializer")
-    return tuple(
-        name
-        for name, value in model._model.graph.initializers.items()
-        if not value.uses() and not value.is_graph_output()
-    )
+    return unused_graph_resources(model._snapshot.graph, "initializer")

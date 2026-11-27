@@ -510,3 +510,51 @@ def test_feedback_distinguishes_preparation_and_cache_branches(tmp_path, monkeyp
     ]
     assert sum(item["failure_check_calls"] for item in feedback) == 1
     assert report.failure_check_calls == 3
+
+
+@pytest.mark.parametrize("check_workers", [1, 2])
+def test_legacy_round_robin_avoids_prefix_restart_and_preserves_fixed_point(
+    tmp_path, check_workers
+):
+    class PrefixProbe:
+        name = "prefix_probe"
+
+        def generate(self, model):
+            # Always offers a rejected candidate; restart-on-accept would re-run
+            # this before every single acceptance of the second pass.
+            if model.node_count > 1:
+                yield Candidate((DeleteNodes((model.node_count - 1,)),))
+
+    class TailCleaner:
+        name = "tail_cleaner"
+
+        def generate(self, model):
+            for index in range(model.node_count - 1):
+                yield Candidate((DeleteNodes((index,)),))
+
+    class KeepLast:
+        def run(self, path):
+            names = {node.name for node in onnx.load(path).graph.node}
+            return F.INTERESTING if "n5" in names else F.NOT_INTERESTING
+
+    reduced, report = ReductionEngine(
+        [PrefixProbe(), TailCleaner()],
+        config=EngineConfig(scheduler="legacy", check_workers=check_workers),
+    ).run(OnnxModel.from_proto(chain_model(6, 5)), KeepLast(), tmp_path)
+    assert reduced.op_types == ("Relu",)
+    assert reduced.node_ids == (5,)
+    assert report.stop_reason == "fixed_point"
+    assert report.minimality["status"] == "pass_fixed_point"
+    # PrefixProbe runs on the 6-node base, then TailCleaner drains all 5 deletions
+    # without restarting PrefixProbe on every intermediate version.
+    assert report.pass_stats["prefix_probe"].failure_check_calls <= 2
+    assert report.pass_stats["tail_cleaner"].accepted == 5
+
+
+def test_delete_nodes_pass_includes_ddmin_complement_direction():
+    model = OnnxModel.from_proto(chain_model(8, 3))
+    edits = [c.edits[0].indices for c in DeleteNodesPass().generate(model)]
+    # Standard granularity-2 chunk (2, 3) AND its complement deleting the other 6 nodes.
+    assert (2, 3) in edits
+    assert (0, 1, 4, 5, 6, 7) in edits
+    assert len(edits) == len(set(edits))

@@ -120,7 +120,6 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--schedulers", default="legacy,stateful,staged")
     parser.add_argument("--cases", default="live_op,live_name,locked,fixed_io,project_output")
-    parser.add_argument("--model-edit-mode", choices=("ir", "auto"), default="ir")
     args = parser.parse_args()
     if args.worker:
         worker(json.loads(args.worker.read_text()))
@@ -148,7 +147,6 @@ def main():
             for budget in ("calls", "time"):
                 config = {
                     "scheduler": scheduler,
-                    "model_edit_mode": args.model_edit_mode,
                     "combination_limit": 16,
                     "collect_performance": True,
                     "max_candidate_check_calls": args.candidate_budget

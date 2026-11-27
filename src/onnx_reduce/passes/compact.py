@@ -1,6 +1,7 @@
 """Bounded dependency fragments with same-type bypasses checked as one edit path."""
 
 from bisect import bisect_left
+from collections import Counter
 from itertools import chain, islice
 
 import onnx
@@ -174,6 +175,22 @@ class CompactFragmentsPass:
             ranks = [len(types[name][1]) for name in node.input if name in types]
             if ranks:
                 (reductions if len(kind[1]) < max(ranks) else boundaries).append(index)
+
+        if not reductions and not boundaries and bypasses:
+            # Same-shape branched/attributed graphs have no shape-changing anchors.
+            # Keep the rarest operator family as anchor witnesses and bypass the rest.
+            counts = Counter((nodes[i].domain, nodes[i].op_type) for i in bypasses)
+            min_count = min(counts.values())
+            max_count = max(counts.values())
+            if min_count < max_count:
+                rare = [
+                    i
+                    for i in sorted(bypasses)
+                    if counts[(nodes[i].domain, nodes[i].op_type)] == min_count
+                ]
+                for i in rare:
+                    bypasses.pop(i, None)
+                boundaries = list(reversed(rare))
 
         # Diverse anchors, without letting a long suffix hide an interior chain.
         anchors = chain(
