@@ -123,6 +123,54 @@ def test_default_search_reaches_four_nodes_in_one_candidate_check(tmp_path, sche
     assert report.artifact_recheck["outcome"] == "interesting"
 
 
+@pytest.mark.parametrize("shortcut_first", [True, False])
+def test_residual_extraction_keeps_shortcut_dependencies_and_interface(tmp_path, shortcut_first):
+    inputs = ["residual", "tail"] if shortcut_first else ["tail", "residual"]
+    proto = h.make_model(
+        h.make_graph(
+            [
+                h.make_node("Neg", ["x"], ["neg"]),
+                h.make_node("Relu", ["neg"], ["residual"]),
+                h.make_node("Sigmoid", ["residual"], ["tail"]),
+                h.make_node("Add", inputs, ["y"]),
+            ],
+            "residual",
+            [h.make_tensor_value_info("x", T.FLOAT, [2])],
+            [h.make_tensor_value_info("y", T.FLOAT, [2])],
+        ),
+        opset_imports=[h.make_opsetid("", 20)],
+    )
+    source = OnnxModel.from_proto(proto)
+
+    class RequiresOps:
+        def __init__(self, *ops):
+            self.ops = ops
+
+        def run(self, path):
+            model = OnnxModel.load(path)
+            hit = (
+                model.input_names == ("x",)
+                and model.output_names == ("y",)
+                and set(self.ops).issubset(model.op_types)
+            )
+            return F.INTERESTING if hit else F.NOT_INTERESTING
+
+    engine = ReductionEngine(config=EngineConfig(max_candidate_check_calls=1))
+    reduced, report = engine.run(source, RequiresOps("Neg", "Relu"), tmp_path)
+    assert reduced.op_types == ("Neg", "Relu")
+    assert report.pass_stats["compact_fragments"].accepted == 1
+    assert report.failure_check_calls == 3
+    assert report.artifact_recheck["outcome"] == "interesting"
+    actual = ReferenceEvaluator(reduced.to_proto()).run(
+        None, {"x": np.array([-2, 1], dtype="float32")}
+    )[0]
+    np.testing.assert_array_equal(actual, [2, 0])
+
+    unchanged, report = engine.run(source, RequiresOps("Sigmoid"), tmp_path)
+    assert unchanged.canonical_hash() == source.canonical_hash()
+    assert report.candidates_accepted == 0
+
+
 def test_compaction_cannot_replace_the_original_failure_without_a_positive_check(tmp_path):
     class RequiresAdd:
         def run(self, path):

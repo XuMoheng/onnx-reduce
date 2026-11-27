@@ -20,6 +20,50 @@ def _tensor_type(info):
     return tensor.elem_type, tuple(dim.dim_value for dim in tensor.shape.dim)
 
 
+def _residual_shortcut(graph, producers, functions, max_visits):
+    """Keep the upstream shortcut of a residual Add exposed as the graph output."""
+    if len(graph.output) != 1 or graph.output[0].name not in producers:
+        return None
+    nodes = graph.node
+    root = nodes[producers[graph.output[0].name]]
+    if (
+        root.domain not in {"", "ai.onnx"}
+        or root.op_type != "Add"
+        or (root.domain, root.op_type) in functions
+        or len(root.input) != 2
+        or root.input[0] == root.input[1]
+        or any(name not in producers for name in root.input)
+    ):
+        return None
+
+    dependencies = []
+    for name in root.input:
+        pending, inputs, retained = [name], set(), set()
+        while pending:
+            if max_visits == 0:
+                return None
+            max_visits -= 1
+            value = pending.pop()
+            inputs.add(value)
+            index = producers.get(value)
+            if index is not None and index not in retained:
+                retained.add(index)
+                pending.extend(nodes[index].input)
+        dependencies.append((inputs, retained))
+    for index, name in enumerate(root.input):
+        if name in dependencies[1 - index][0]:
+            return Candidate(
+                (
+                    ExtractNodes(
+                        tuple(sorted(dependencies[index][1])),
+                        outputs=(name,),
+                        preserve_interface=True,
+                    ),
+                )
+            )
+    return None
+
+
 class CompactFragmentsPass:
     """Keep shape-changing chains while bypassing compatible branch plumbing.
 
@@ -48,12 +92,16 @@ class CompactFragmentsPass:
         nodes = graph.node
         if len(nodes) < 2 or not any(len(node.input) > 1 or node.attribute for node in nodes):
             return
+        functions = {(function.domain, function.name) for function in proto.functions}
+        producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
+        shortcut = _residual_shortcut(graph, producers, functions, self.max_visits)
+        if shortcut is not None:
+            yield shortcut
         types = {
             info.name: kind
             for info in chain(graph.input, graph.value_info, graph.output)
             if (kind := _tensor_type(info)) is not None
         }
-        functions = {(function.domain, function.name) for function in proto.functions}
         constants = {tensor.name for tensor in graph.initializer}
         for tensor in graph.initializer:
             types[tensor.name] = tensor.data_type, tuple(tensor.dims)
@@ -94,7 +142,6 @@ class CompactFragmentsPass:
                 for name, info in model.infer_value_info(missing).items()
                 if (kind := _tensor_type(info)) is not None
             )
-        producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
         outputs = {value.name for value in graph.output}
         bypasses = {}
         reductions, boundaries = [], []

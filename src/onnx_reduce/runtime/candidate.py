@@ -4,19 +4,33 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from onnx_reduce.config import ExecutionConfig
 from onnx_reduce.edits import Candidate
 from onnx_reduce.failure_check.contract import FailureCheckResult
-from onnx_reduce.failure_check.evaluator import Evaluation, EvaluationBudgetExceeded, Evaluator
+from onnx_reduce.failure_check.evaluator import (
+    Evaluation,
+    EvaluationBudgetExceeded,
+    EvaluationInFlight,
+    Evaluator,
+    PendingCheck,
+)
 from onnx_reduce.performance import current_performance, sample
 from onnx_reduce.preparation import PreparationCaches, edit_key
 from onnx_reduce.runtime.budget import SearchBudget
 from onnx_reduce.runtime.result import AttemptResult
 from onnx_reduce.search.types import CandidateFeedback
 from onnx_reduce.types import EditApplicationError, ModelAdapter, ModelCost, ValidationResult
+
+
+@dataclass(frozen=True)
+class PendingCandidate:
+    check: PendingCheck | None
+    finish: Callable[[], AttemptResult]
 
 
 class CandidateExecutor:
@@ -44,7 +58,9 @@ class CandidateExecutor:
         self,
         base_model: ModelAdapter,
         candidate: Candidate,
-    ) -> AttemptResult:
+        *,
+        pool: ThreadPoolExecutor | None = None,
+    ) -> AttemptResult | PendingCandidate:
         evaluator, run_dir = self.evaluator, self.run_dir
         clock = time.perf_counter if current_performance() is not None else None
         attempt_started = clock() if clock else None
@@ -56,9 +72,11 @@ class CandidateExecutor:
         evidence = {}
         record_status = None
 
-        def finish(status, cost=None, accepted_model=None, **details):
+        def finish(status, cost=None, accepted_model=None, *, preparation=None, **details):
             preparation_seconds = (
-                max(0.0, clock() - attempt_started - evaluation_seconds) if clock else None
+                max(0.0, clock() - attempt_started - evaluation_seconds)
+                if clock and preparation is None
+                else preparation
             )
             return AttemptResult(
                 CandidateFeedback(
@@ -152,54 +170,69 @@ class CandidateExecutor:
             if not self.budget.allows_time():
                 raise EvaluationBudgetExceeded("search time budget exhausted")
 
-        # Cached decisions consume no calls, even when the quota is exactly
-        # spent. The evaluator checks its cache before enforcing this limit.
-        try:
-            evaluation_started = clock() if clock else None
-            result = evaluator.evaluate(
-                candidate_path,
-                digest,
-                metadata=candidate.to_dict(),
-                allow_execution=self.budget.allows_call(evaluator.calls - self.initial_calls),
-                prepare=prepare,
+        def resolve(verdict, *, preparation=None):
+            nonlocal result, evidence, record_status
+            result = verdict
+            evidence = {
+                "digest": digest,
+                "cost": asdict(candidate_cost),
+                "cache_hit": result.cache_hit,
+                "target_identity_mismatch": result.target_identity_mismatch,
+            }
+            record_status = result.outcome.value
+            self._cache_rejection(
+                candidate,
+                record_status,
+                model_path=str(result.model_path),
+                **evidence,
             )
-            if clock:
-                evaluation_seconds = max(
-                    0.0, clock() - evaluation_started - materialization_seconds
-                )
-        except EvaluationBudgetExceeded:
-            evidence = {"reason": "calls" if self.budget.allows_time() else "time"}
-            return finish("budget_exhausted")
-        details = {
-            "digest": digest,
-            "cost": asdict(candidate_cost),
-            "cache_hit": result.cache_hit,
-            "target_identity_mismatch": result.target_identity_mismatch,
-        }
-        self._cache_rejection(
-            candidate,
-            result.outcome.value,
-            model_path=str(result.model_path),
-            **details,
-        )
-        evidence = details
-        record_status = result.outcome.value
-        if result.outcome is not FailureCheckResult.INTERESTING:
+            accepted = result.outcome is FailureCheckResult.INTERESTING
             return finish(
-                result.outcome.value,
+                "accepted" if accepted else record_status,
                 candidate_cost,
+                candidate_model if accepted else None,
+                preparation=preparation,
                 cache_source="content" if result.cache_hit else None,
                 failure_check_calls=int(not result.cache_hit),
                 target_identity_mismatch=result.target_identity_mismatch,
             )
-        # All passes, including cleanup, are gated by failure checks.
-        return finish(
-            "accepted",
-            candidate_cost,
-            candidate_model,
-            cache_source="content" if result.cache_hit else None,
-            failure_check_calls=int(not result.cache_hit),
-        )
+
+        def evaluate(worker_pool):
+            nonlocal evidence, evaluation_seconds
+            # Evaluate the cache before applying quotas, including when a
+            # duplicate waited for an earlier check to publish its verdict.
+            try:
+                evaluation_started = clock() if clock else None
+                evaluation = evaluator.evaluate(
+                    candidate_path,
+                    digest,
+                    metadata=candidate.to_dict(),
+                    allow_execution=self.budget.allows_call(evaluator.calls - self.initial_calls),
+                    prepare=prepare,
+                    pool=worker_pool,
+                )
+            except EvaluationInFlight:
+                return PendingCandidate(None, lambda: evaluate(None))
+            except EvaluationBudgetExceeded:
+                evidence = {"reason": "calls" if self.budget.allows_time() else "time"}
+                return finish("budget_exhausted")
+
+            if isinstance(evaluation, PendingCheck):
+                preparation = clock() - attempt_started if clock else None
+
+                def finish_pending():
+                    nonlocal evaluation_seconds
+                    verdict, evaluation_seconds = evaluator.finish_pending(evaluation)
+                    return resolve(verdict, preparation=preparation)
+
+                return PendingCandidate(evaluation, finish_pending)
+            if clock:
+                evaluation_seconds = max(
+                    0.0, clock() - evaluation_started - materialization_seconds
+                )
+            return resolve(evaluation)
+
+        return evaluate(pool)
 
     def _cache_rejection(self, candidate, status, *, model_path=None, **details):
         # Only deterministic rejections belong in the preparation cache.

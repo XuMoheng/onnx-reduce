@@ -72,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum candidate failure check calls",
     )
     parser.add_argument(
+        "--check-workers",
+        type=int,
+        default=1,
+        help="parallel candidate checks in feedback-independent scans (default: 1)",
+    )
+    parser.add_argument(
         "--time-budget-seconds",
         type=float,
         help="soft wall-clock search budget; final recheck always runs",
@@ -191,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             execution=ExecutionConfig(
                 objective=args.objective,
                 max_candidate_check_calls=args.max_candidate_check_calls,
+                check_workers=args.check_workers,
                 time_budget_seconds=args.time_budget_seconds,
                 cache_enabled=not args.no_cache,
                 collect_performance=args.performance,

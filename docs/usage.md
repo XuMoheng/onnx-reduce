@@ -130,6 +130,7 @@ uv run --locked onnx-reduce cases/original.onnx \
 | `--report PATH` | 不额外导出；指定后复制一份 JSON 报告到此处 |
 | `--timeout SECONDS` | `60`；单次判定超时，必须为有限正数 |
 | `--max-candidate-check-calls N` | 不设上限；非负整数，`0` 跳过候选搜索 |
+| `--check-workers N` | `1`；在可并行扫描阶段最多同时运行 N 个候选判定 |
 | `--time-budget-seconds N` | 不设上限；软墙钟预算，必须为有限正数 |
 | `--scheduler legacy\|stateful\|staged` | `legacy`；另提供有状态调度与分阶段搜索两种实验策略 |
 | `--goal fast\|complete` | 仅 staged；默认 complete，fast 省略固定点扫描 |
@@ -152,6 +153,21 @@ uv run --locked onnx-reduce cases/original.onnx \
 
 完整帮助：`uv run --locked onnx-reduce --help`。旧参数 `--max-tests`、`--checker`
 已移除，分别改用 `--max-candidate-check-calls`、`--validation-mode`。
+
+### 并行运行慢判定
+
+如果单次后端判定较慢，可以在原命令上加 `--check-workers 4 --performance`。
+`legacy` 在同一模型版本内并行判定。`stateful` 和 `staged` 在最终覆盖扫描时并行，
+依赖反馈的启发式搜索仍逐个判定。初检与最终产物复检独立执行。
+
+并行运行要求判定命令可重入。判定脚本可以在候选模型所在目录写编译产物，也可以为每次调用
+创建独立临时目录。固定文件名、共享可变状态以及同一设备上的资源争用可能影响判定结果。
+增大并发数时可对照串行的故障签名、超时率和最终复检，并以实际耗时选择并发数。
+
+候选仍按调度顺序提交。接受编辑后，提前启动的旧版本判定会收尾，并记入总调用数和调用预算。
+`optimizations.discarded_check_calls` 统计这些调用，`evaluations.jsonl` 将其标记为
+`discarded`。并发时 `performance.stages.external_check.inclusive_seconds` 是各次判定耗时之和，
+墙钟用时看 `duration_seconds`。
 
 ### 选择搜索调度
 
@@ -283,7 +299,10 @@ uv run --locked onnx-reduce input.onnx --test '/absolute/path/check-backend' \
 
 ## 大图缩减停滞时
 
-当前默认先尝试有界的复合子图片段：沿形状变化节点的依赖回溯，将同 dtype、同具体 shape
+如果单一图输出来自残差 Add，且一侧依赖另一侧，工具会先尝试把上游残差端点作为图输出，
+同时删除后续分支。候选沿用原图的输入输出接口，接受前仍会检查原始故障。
+
+接下来尝试有界的复合子图片段：沿形状变化节点的依赖回溯，将同 dtype、同具体 shape
 的旁路、输出截断和无关资源清理合成一个候选。每个候选仍须通过校验并复现同一故障，
 不假设计算语义等价。未知 shape 和控制流会回退到后续策略。
 随后进行最多 16 次快速候选探测、输出及资源清理，再尝试缩维、节点删除和旁路等策略，

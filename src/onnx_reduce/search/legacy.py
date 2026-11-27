@@ -17,6 +17,7 @@ class LegacyScheduler:
 
     name = "legacy"
     stop_reason = "fixed_point"
+    allows_check_lookahead = True
 
     def __init__(self, passes: Sequence[ReductionPass], model: ModelAdapter):
         self._state = SearchState(passes, model)

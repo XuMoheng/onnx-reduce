@@ -74,6 +74,10 @@ class StagedScheduler:
     def stage(self):
         return self._progress.stage
 
+    @property
+    def allows_check_lookahead(self):
+        return self._finalizer is not None
+
     def _one_pass(self, model, stage, index):
         reduction_pass = self._state.passes[index]
         if (

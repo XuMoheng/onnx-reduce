@@ -10,6 +10,9 @@ class Scheduler(Protocol):
     name: str
     stop_reason: str
 
+    @property
+    def allows_check_lookahead(self) -> bool: ...
+
     def next_attempt(self, model: ModelAdapter) -> ScheduledAttempt | None: ...
 
     def observe(

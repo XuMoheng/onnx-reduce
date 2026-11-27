@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from onnx_reduce.failure_check.contract import FailureCheckResult
 from onnx_reduce.failure_check.runner import FailureCheckObservation, FailureCheckRunnable
-from onnx_reduce.performance import measure
+from onnx_reduce.performance import current_performance
 from onnx_reduce.preparation import MetadataCache, metadata_key
 from onnx_reduce.storage import write_text
 
@@ -25,6 +27,19 @@ class Evaluation:
 
 class EvaluationBudgetExceeded(RuntimeError):
     """The next evaluation needs a process call but has no search quota."""
+
+
+class EvaluationInFlight(RuntimeError):
+    """An earlier check must finish before this candidate can use its verdict."""
+
+
+@dataclass(frozen=True)
+class PendingCheck:
+    number: int
+    path: Path
+    digest: str
+    metadata: dict | None
+    observation: Future[tuple[FailureCheckObservation, float]]
 
 
 class TargetMatcher:
@@ -81,6 +96,7 @@ class Evaluator:
         self.cache_enabled = cache_enabled
         self.matcher = TargetMatcher(target_mode, signature_regex)
         self.cache = MetadataCache("content", enabled=cache_enabled)
+        self._in_flight: set[str] = set()
         self.calls = 0
         self.cache_hits = 0
 
@@ -94,7 +110,8 @@ class Evaluator:
         metadata: dict | None = None,
         allow_execution: bool = True,
         prepare: Callable[[], None] | None = None,
-    ) -> Evaluation:
+        pool: ThreadPoolExecutor | None = None,
+    ) -> Evaluation | PendingCheck:
         key = metadata_key("content", digest)
         if not mandatory:
             cached = self.cache.get(key)
@@ -110,28 +127,80 @@ class Evaluator:
                     metadata=metadata,
                     source="content",
                 )
+            if pool is not None and digest in self._in_flight:
+                raise EvaluationInFlight
         if not mandatory and not allow_execution:
             raise EvaluationBudgetExceeded("candidate failure check call budget exhausted")
         # Preparation is lazy: hits and exhausted call quotas need no model file.
         if prepare is not None:
             prepare()
         self.calls += 1
-        observe = getattr(self.failure_check_runner, "observe", None)
-        with measure("external_check"):
-            observation = (
-                observe(path)
-                if observe is not None
-                else FailureCheckObservation(self.failure_check_runner.run(path))
+        if pool is not None:
+            pending = PendingCheck(
+                self.calls, path, digest, metadata, pool.submit(self._observe, path)
             )
+            if self.cache_enabled:
+                self._in_flight.add(digest)
+            return pending
+        observation, elapsed = self._observe(path)
+        return self._complete(
+            self.calls, path, digest, metadata, observation, elapsed, initial=initial
+        )
+
+    def _observe(self, path):
+        started = time.perf_counter()
+        observe = getattr(self.failure_check_runner, "observe", None)
+        observation = (
+            observe(path)
+            if observe is not None
+            else FailureCheckObservation(self.failure_check_runner.run(path))
+        )
+        return observation, time.perf_counter() - started
+
+    def finish_pending(
+        self, check: PendingCheck, *, discarded: bool = False
+    ) -> tuple[Evaluation, float]:
+        self._in_flight.discard(check.digest)
+        observation, elapsed = check.observation.result()
+        result = self._complete(
+            check.number,
+            check.path,
+            check.digest,
+            check.metadata,
+            observation,
+            elapsed,
+            discarded=discarded,
+        )
+        return result, elapsed
+
+    def _complete(
+        self,
+        number,
+        path,
+        digest,
+        metadata,
+        observation,
+        elapsed,
+        *,
+        initial=False,
+        discarded=False,
+    ):
+        profile = current_performance()
+        if profile is not None:
+            profile.record_stage("external_check", elapsed)
         result = replace(self.matcher.match(observation, initial=initial), model_path=path)
-        logs = self.workdir / "checks" / f"{self.calls:08d}"
+        logs = self.workdir / "checks" / f"{number:08d}"
         logs.mkdir(parents=True)
         write_text(logs / "stdout.log", observation.stdout)
         write_text(logs / "stderr.log", observation.stderr)
-        self._record(path, digest, result, observation, metadata)
-        if self.cache_enabled and result.outcome is not FailureCheckResult.INCONCLUSIVE:
+        self._record(path, digest, result, observation, metadata, logs=logs, discarded=discarded)
+        if (
+            self.cache_enabled
+            and not discarded
+            and result.outcome is not FailureCheckResult.INCONCLUSIVE
+        ):
             self.cache.put(
-                key,
+                metadata_key("content", digest),
                 json.dumps(
                     {
                         "model": str(path),
@@ -150,7 +219,18 @@ class Evaluator:
         self._record(path, digest, result, None, metadata, cache_source=source)
         return result
 
-    def _record(self, path, digest, result, observation, metadata, *, cache_source=None):
+    def _record(
+        self,
+        path,
+        digest,
+        result,
+        observation,
+        metadata,
+        *,
+        cache_source=None,
+        logs=None,
+        discarded=False,
+    ):
         record = {
             "model": str(path),
             "digest": digest,
@@ -161,6 +241,8 @@ class Evaluator:
         }
         if cache_source is not None:
             record["cache_source"] = cache_source
+        if discarded:
+            record["discarded"] = True
         if observation is not None:
             record["observation"] = {
                 "outcome": observation.outcome.value,
@@ -169,7 +251,7 @@ class Evaluator:
                 "timed_out": observation.timed_out,
                 "duration_seconds": observation.duration_seconds,
                 "output_truncated": observation.output_truncated,
-                "logs": str(self.workdir / "checks" / f"{self.calls:08d}"),
+                "logs": str(logs),
             }
         write_text(
             self.workdir / "evaluations.jsonl",

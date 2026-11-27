@@ -96,6 +96,10 @@ class StatefulScheduler:
     stop_reason = "fixed_point"
     phase_quantum = 8
 
+    @property
+    def allows_check_lookahead(self):
+        return self._mode == "coverage"
+
     def __init__(self, passes: Sequence[ReductionPass], model: ModelAdapter):
         self._state = SearchState(passes, model)
         node_passes = {

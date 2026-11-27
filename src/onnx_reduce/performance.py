@@ -48,6 +48,14 @@ class PerformanceStats:
         self._elapsed = perf_counter() - self._started
         self._peak_rss = self.peak_rss()
 
+    def record_stage(self, name: str, elapsed: float, child_elapsed: float = 0.0) -> None:
+        stage = self.stages.setdefault(
+            name, {"calls": 0, "inclusive_seconds": 0.0, "exclusive_seconds": 0.0}
+        )
+        stage["calls"] += 1
+        stage["inclusive_seconds"] += elapsed
+        stage["exclusive_seconds"] += max(0.0, elapsed - child_elapsed)
+
     @staticmethod
     def peak_rss() -> int:
         # macOS reports bytes; Linux reports KiB. This is the process lifetime
@@ -102,12 +110,7 @@ def measure(name: str) -> Iterator[None]:
         stats._stack.pop()
         if stats._stack:
             stats._stack[-1][1] += elapsed
-        stage = stats.stages.setdefault(
-            name, {"calls": 0, "inclusive_seconds": 0.0, "exclusive_seconds": 0.0}
-        )
-        stage["calls"] += 1
-        stage["inclusive_seconds"] += elapsed
-        stage["exclusive_seconds"] += max(0.0, elapsed - frame[1])
+        stats.record_stage(name, elapsed, frame[1])
 
 
 def measured(name: str):

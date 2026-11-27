@@ -35,10 +35,13 @@ class ExecutionConfig:
     time_budget_seconds: float | None = None
     cache_enabled: bool = True
     collect_performance: bool = False
+    check_workers: int = 1
 
     def __post_init__(self):
         if self.objective not in {"nodes", "bytes", "tensors"}:
             raise ValueError("unknown objective")
+        if type(self.check_workers) is not int or self.check_workers < 1:
+            raise ValueError("check_workers must be a positive integer")
         if self.max_candidate_check_calls is not None and (
             type(self.max_candidate_check_calls) is not int or self.max_candidate_check_calls < 0
         ):

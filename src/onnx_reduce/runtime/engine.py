@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from inspect import getattr_static
 from pathlib import Path
@@ -19,9 +22,10 @@ from onnx_reduce.preparation import PreparationCaches, preparation_caches
 from onnx_reduce.report import PassStats, ReductionReport
 from onnx_reduce.runtime.artifacts import checkpoint
 from onnx_reduce.runtime.budget import SearchBudget
-from onnx_reduce.runtime.candidate import CandidateExecutor
+from onnx_reduce.runtime.candidate import CandidateExecutor, PendingCandidate
 from onnx_reduce.runtime.reporting import (
     record_attempt,
+    record_candidate,
     record_evaluation,
     record_progress,
     record_schedule,
@@ -241,51 +245,9 @@ class ReductionEngine:
             caches=caches,
             budget=budget,
         )
-        candidate_sequence_number = 0
-        while True:
-            attempt = scheduler.next_attempt(current_model)
-            if attempt is None:
-                report.stop_reason = scheduler.stop_reason
-                break
-            if self.config.execution.max_candidate_check_calls == 0 or not budget.allows_time():
-                report.stop_reason = "budget_exhausted"
-                break
-            base_digest = current_model.canonical_hash()
-            candidate = attempt.candidate
-            if attempt.base_digest != base_digest or candidate.base_digest not in (
-                None,
-                base_digest,
-            ):
-                raise ReductionError("pass produced a candidate for a different base")
-            candidate = replace(
-                candidate,
-                base_digest=base_digest,
-                pass_name=attempt.reduction_pass.name,
-                sequence_number=candidate_sequence_number,
-            )
-            candidate_sequence_number += 1
-            outcome = executor.execute(current_model, candidate)
-            record_attempt(
-                run_dir, candidate, attempt.reduction_pass.name, outcome, report, self.progress
-            )
-            if outcome.feedback.status == "budget_exhausted":
-                record_schedule(run_dir, attempt, candidate, None)
-                report.stop_reason = "budget_exhausted"
-                break
-            record_schedule(run_dir, attempt, candidate, outcome.feedback)
-            scheduler.observe(attempt, outcome.feedback, outcome.accepted_model)
-            record_progress(
-                outcome.accepted_model or current_model,
-                report,
-                run_dir,
-                attempt.stage or attempt.source,
-                outcome.feedback.status,
-                force=outcome.accepted_model is not None,
-            )
-            if outcome.accepted_model is not None:
-                current_model = outcome.accepted_model
-                report.scheduler = scheduler.to_dict()
-                checkpoint(current_model, report, run_dir, started, checkpoint_artifacts)
+        current_model = self._search(
+            current_model, scheduler, executor, report, started, checkpoint_artifacts
+        )
 
         coverage = scheduler.coverage()
         if report.stop_reason == "fixed_point" and (
@@ -354,3 +316,111 @@ class ReductionEngine:
         }
         write_json(run_dir / "replay.json", replay)
         return current_model, report
+
+    def _search(self, model, scheduler, executor, report, started, checkpoint_artifacts):
+        config = self.config.execution
+        workers = config.check_workers
+        run_dir = executor.run_dir
+        pending = deque()
+        sequence_number = 0
+        out_of_time = False
+        if workers > 1:
+            report.optimizations.update(check_workers=workers, discarded_check_calls=0)
+
+        pool_context = ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
+        with pool_context as pool:
+            while True:
+                if not pending:
+                    if out_of_time:
+                        report.stop_reason = "budget_exhausted"
+                        break
+                    checks_started = 0
+                    # Cache hits and validation failures occupy queue entries
+                    # without using check workers. Bound both types of work.
+                    for _ in range(workers * 8):
+                        attempt = scheduler.next_attempt(model)
+                        if attempt is None:
+                            break
+                        if (
+                            config.max_candidate_check_calls == 0
+                            or not executor.budget.allows_time()
+                        ):
+                            out_of_time = True
+                            break
+                        base_digest = model.canonical_hash()
+                        candidate = attempt.candidate
+                        if attempt.base_digest != base_digest or candidate.base_digest not in (
+                            None,
+                            base_digest,
+                        ):
+                            raise ReductionError("pass produced a candidate for a different base")
+                        candidate = replace(
+                            candidate,
+                            base_digest=base_digest,
+                            pass_name=attempt.reduction_pass.name,
+                            sequence_number=sequence_number,
+                        )
+                        sequence_number += 1
+                        worker_pool = pool if scheduler.allows_check_lookahead else None
+                        outcome = executor.execute(model, candidate, pool=worker_pool)
+                        pending.append((attempt, candidate, outcome))
+                        if isinstance(outcome, PendingCandidate):
+                            if outcome.check is None:
+                                break
+                            checks_started += 1
+                            if checks_started == workers:
+                                break
+                        elif len(pending) == 1 or outcome.feedback.status in {
+                            "accepted",
+                            "budget_exhausted",
+                        }:
+                            break
+                    if not pending:
+                        report.stop_reason = (
+                            "budget_exhausted" if out_of_time else scheduler.stop_reason
+                        )
+                        break
+
+                attempt, candidate, outcome = pending.popleft()
+                if isinstance(outcome, PendingCandidate):
+                    outcome = outcome.finish()
+                pass_name = attempt.reduction_pass.name
+                record_attempt(run_dir, candidate, pass_name, outcome, report, self.progress)
+                if outcome.feedback.status == "budget_exhausted":
+                    record_schedule(run_dir, attempt, candidate, None)
+                    report.stop_reason = "budget_exhausted"
+                    break
+                record_schedule(run_dir, attempt, candidate, outcome.feedback)
+                scheduler.observe(attempt, outcome.feedback, outcome.accepted_model)
+                record_progress(
+                    outcome.accepted_model or model,
+                    report,
+                    run_dir,
+                    attempt.stage or attempt.source,
+                    outcome.feedback.status,
+                    force=outcome.accepted_model is not None,
+                )
+                if outcome.accepted_model is not None:
+                    model = outcome.accepted_model
+                    report.scheduler = scheduler.to_dict()
+                    checkpoint(model, report, run_dir, started, checkpoint_artifacts)
+                    while pending:
+                        discarded_attempt, discarded_candidate, discarded = pending.popleft()
+                        if isinstance(discarded, PendingCandidate) and discarded.check is not None:
+                            result, _ = executor.evaluator.finish_pending(
+                                discarded.check, discarded=True
+                            )
+                            record_evaluation(result, report)
+                            stats = report.pass_stats[discarded_attempt.reduction_pass.name]
+                            stats.generated += 1
+                            stats.failure_check_calls += 1
+                            report.candidates_generated += 1
+                            report.optimizations["discarded_check_calls"] += 1
+                            record_candidate(
+                                run_dir,
+                                discarded_candidate,
+                                "discarded",
+                                digest=discarded.check.digest,
+                                outcome=result.outcome.value,
+                            )
+        return model
