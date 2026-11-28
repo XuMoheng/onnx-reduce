@@ -96,28 +96,12 @@ def check_fixed_point(report, limit):
     assert (report.stop_reason, report.minimality["status"]) == ("fixed_point", "pass_fixed_point")
 
 
-def perf_gap(reason):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"PERF: {reason}")
-
-
 @pytest.mark.parametrize(
     ("case", "scheduler"),
     [
-        *(
-            (case, scheduler)
-            for case in ("single", "shape", "double", "residual")
-            for scheduler in SCHEDULERS
-        ),
-        *(
-            pytest.param(
-                "locked",
-                scheduler,
-                marks=perf_gap(
-                    "200 nodes, zero accepts and 600 checks, rejected candidates exhaust the coverage budget"
-                ),
-            )
-            for scheduler in SCHEDULERS
-        ),
+        (case, scheduler)
+        for case in ("single", "shape", "double", "residual", "locked")
+        for scheduler in SCHEDULERS
     ],
 )
 def test_scaled_topologies_reach_the_minimum_and_fixed_point(tmp_path, scheduler, case):
@@ -228,23 +212,7 @@ def test_scaled_parallel_interference_leaves_connected_three_node_witness(tmp_pa
     check_fixed_point(report, 120)
 
 
-@pytest.mark.parametrize(
-    "scheduler",
-    [
-        pytest.param(
-            scheduler,
-            marks=perf_gap(
-                f"{early} nodes by checks 32/64 and {final} of 240 after 200, "
-                "local edits fail to contract all anchor intervals early"
-            ),
-        )
-        for scheduler, early, final in [
-            ("legacy", "240/225", 225),
-            ("stateful", "226/226", 174),
-            ("staged", "225/225", 211),
-        ]
-    ],
-)
+@pytest.mark.parametrize("scheduler", SCHEDULERS)
 def test_sparse_gates_make_early_progress_and_keep_only_required_nodes(tmp_path, scheduler):
     source = OnnxModel.from_proto(chain_model(240, 120))
     required = {f"n{i}" for i in range(15, 240, 30)}
@@ -677,7 +645,7 @@ def test_constant_folding_legacy_baseline_hard_gate(tmp_path):
 
 @pytest.mark.parametrize(
     ("scheduler", "max_nodes"),
-    [("legacy", 32), ("stateful", 174), ("staged", 211)],
+    [("legacy", 8), ("stateful", 8), ("staged", 8)],
 )
 def test_sparse_gates_baseline_hard_gate(tmp_path, scheduler, max_nodes):
     """Non-xfail regression guard for sparse-gates current node-count baseline."""
@@ -694,3 +662,19 @@ def test_sparse_gates_baseline_hard_gate(tmp_path, scheduler, max_nodes):
     _, cost = check_valid_artifact(reduced, report)
     assert cost.node_count <= max_nodes
     assert self_seconds(report) < 10.0
+
+
+def test_non_periodic_sparse_gates_converge_with_bypass_cursor(tmp_path):
+    """Non-periodic scattered gates still contract sharply via persistent bypass cursor."""
+    source = OnnxModel.from_proto(chain_model(120, 60))
+    required = {f"n{i}" for i in (3, 19, 41, 77, 108)}
+    oracle = GraphCheck(lambda g: required <= {n.name for n in live_nodes(g)})
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler="legacy",
+            max_candidate_check_calls=168,
+            collect_performance=True,
+        )
+    ).run(source, oracle, tmp_path)
+    check_artifact(reduced, report, (5, 1, 0, 1, 1, 0))
+    check_fixed_point(report, 170)

@@ -143,7 +143,10 @@ class ExtractNodesPass:
                 yield tuple(range(size, count))
                 yield tuple(range(0, count - size))
             yield from _cone_and_pair_groups()
+            min_size = max(2, count // 4) if count > 80 else 1
             for size in sizes[1:]:
+                if size < min_size:
+                    break
                 yield from contiguous_partitions(count, size)
 
         partitions = _partitions()
@@ -240,10 +243,13 @@ class ExtractNodesPass:
                 else:
                     # On tiny <=4-node witnesses, skip redundant input-only aliasing
                     # when the fragment already keeps a graph output (covered by DeleteNodes).
+                    # On large >80-node graphs, keep interface aliasing for halves and rare pairs.
                     keeps_output = any(
                         out in graph_outputs for i in group for out in graph.node[i].output
                     )
-                    allow_alias = not (len(graph.node) <= 4 and keeps_output)
+                    allow_alias = not (len(graph.node) <= 4 and keeps_output) and not (
+                        len(graph.node) > 80 and not priority and len(group) != half
+                    )
                 if allow_alias:
                     edit = ExtractNodes(group, outputs=outputs, preserve_interface=True)
                     if priority:

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from onnx_reduce.edits import Candidate, DeleteNodes, ExtractNodes
-from onnx_reduce.passes.groups import partition_sizes
+from onnx_reduce.passes.groups import search_partition_sizes
 from onnx_reduce.performance import measured
 from onnx_reduce.types import NodeSearchModel, RegionSearchModel
 
@@ -151,7 +151,7 @@ def graph_regions(model: NodeSearchModel, *, minimum_size: int = 1) -> tuple[Reg
                 key=ordering,
             )
         )
-    for size in partition_sizes(len(ids)):
+    for size in search_partition_sizes(len(ids)):
         result.extend(
             sorted(
                 (
@@ -175,6 +175,8 @@ def region_choices(
     directions = ("delete", "keep", "extract") if include_extract else ("delete", "keep")
     for region in regions:
         for direction in directions:
+            if direction == "keep" and len(model.node_ids) > 64 and len(region.node_ids) == 1:
+                continue
             candidate = NodeRegion(region.node_ids).candidate(model, direction, digest)
             if candidate is not None:
                 yield candidate, direction, region

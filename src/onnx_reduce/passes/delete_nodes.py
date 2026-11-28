@@ -7,7 +7,12 @@ from typing import Any
 
 from onnx_reduce.edits import Candidate, DeleteNodes
 from onnx_reduce.passes.base import RemovalGroup
-from onnx_reduce.passes.groups import contiguous_partitions, is_coarse, partition_sizes
+from onnx_reduce.passes.groups import (
+    contiguous_partitions,
+    is_coarse,
+    partition_sizes,
+    search_partition_sizes,
+)
 from onnx_reduce.types import NodeSearchModel
 
 _granularities = partition_sizes
@@ -35,7 +40,7 @@ class DeleteNodesPass:
         count = model.node_count
         all_indices = tuple(range(count))
         seen: set[tuple[int, ...]] = set()
-        for granularity in partition_sizes(count):
+        for granularity in search_partition_sizes(count):
             chunks = list(contiguous_partitions(count, granularity))
             for indices in chunks:
                 if indices and indices not in seen:

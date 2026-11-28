@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from onnx_reduce.edits import DeleteNodes
 from onnx_reduce.passes.base import CursorPass, NodeSearchPass, StagedPass
+from onnx_reduce.passes.rewrite import bypass_cursor_hint
 from onnx_reduce.performance import measure, measured, timed_candidates
 from onnx_reduce.search.coverage import REGION_SCOPE, Finalizer
 from onnx_reduce.search.cursors import RemovalCursor
@@ -48,6 +49,7 @@ class StagedScheduler:
             raise ValueError("cursor node editing requires node_ids and id_to_index on the model")
         self._fine_cursors = {}
         self._region_anchor = None
+        self._bypass_hint: tuple[int, int | None] | None = None
         self._current_model = model
         self._node_passes = [i for i, item in enumerate(passes) if isinstance(item, NodeSearchPass)]
         if self._node_passes and not isinstance(model, NodeSearchModel):
@@ -126,6 +128,17 @@ class StagedScheduler:
                         cursor_state=state,
                     )
         elif isinstance(reduction_pass, StagedPass) and stage != "deep":
+            if (
+                stage in {"coarse", "fine"}
+                and self._bypass_hint is not None
+                and hasattr(reduction_pass, "generate_from_cursor")
+            ):
+                size, anchor_id = self._bypass_hint
+                self._bypass_hint = None
+                for candidate in reduction_pass.generate_from_cursor(
+                    model, size, anchor_id, stage=stage
+                ):
+                    yield self._state.attempt(candidate, index, source=stage, stage=stage)
             with measure("candidate_generation"), measure(f"generate/{reduction_pass.name}"):
                 iterator = iter(reduction_pass.generate_stage(model, stage))
             while True:
@@ -260,7 +273,17 @@ class StagedScheduler:
                 for cleared in self.stages[target_index:]:
                     self._progress.ends.pop(cleared, None)
         self._state.accept(accepted_model)
-        self._rotation.accepted()
+        self._bypass_hint = bypass_cursor_hint(self._current_model, accepted_model, attempt)
+        major_cut = (
+            not is_finalization
+            and hasattr(attempt.reduction_pass, "generate_from_cursor")
+            and feedback.candidate_cost is not None
+            and feedback.base_cost.node_count - feedback.candidate_cost.node_count >= 2
+        )
+        self._rotation.accepted(
+            pass_index=attempt.pass_index if major_cut else None,
+            turn_budget=self.pass_quantum * 2 if major_cut else None,
+        )
         for cursor in self._fine_cursors.values():
             cursor.accepted()
         affected_ids = attempt.region_ids

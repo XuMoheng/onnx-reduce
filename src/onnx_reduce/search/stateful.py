@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 
 from onnx_reduce.passes.base import NodeSearchPass, ReductionPass
+from onnx_reduce.passes.rewrite import bypass_cursor_hint
 from onnx_reduce.performance import measure, measured, timed_candidates
 from onnx_reduce.preparation import edit_key
 from onnx_reduce.search.coverage import iter_coverage
@@ -71,14 +72,20 @@ class _NodeSearch:
                     if self.size == 1:
                         self._exhausted = True
                         return None
-                    self.size = max(1, self.size // 2)
+                    nxt = max(1, self.size // 2)
+                    if len(self.ids) > 64 and 1 < nxt < max(2, len(self.ids) // 8):
+                        nxt = 1
+                    self.size = nxt
                     self.anchor = None
                     self._start_scale(model)
                     continue
                 last = model.id_to_index[self._region.ids[-1]]
                 self.anchor = self.ids[(last + 1) % len(self.ids)]
-                other = "keep" if self.preferred_direction == "delete" else "delete"
-                self._directions = iter((self.preferred_direction, other))
+                if len(self.ids) > 64 and self.size == 1:
+                    self._directions = iter(("delete",))
+                else:
+                    other = "keep" if self.preferred_direction == "delete" else "delete"
+                    self._directions = iter((self.preferred_direction, other))
                 continue
             candidate = self._region.candidate(model, direction, digest)
             if candidate is None:
@@ -118,13 +125,17 @@ class StatefulScheduler:
         self._mode = "heuristic"
         self._phase = 0
         self._used = 0
+        self._turn_quantum = self.phase_quantum
         self._done = [False] * len(self._state.passes)
         self._generators = [None] * len(self._state.passes)
         self._coverage_iterator = None
+        self._current_model = model
+        self._bypass_hint: tuple[int, int | None] | None = None
 
     def _advance(self) -> None:
         self._phase = (self._phase + 1) % len(self._state.passes)
         self._used = 0
+        self._turn_quantum = self.phase_quantum
 
     def _cover(self, model):
         for attempt in iter_coverage(
@@ -141,13 +152,14 @@ class StatefulScheduler:
 
     @measured("scheduler")
     def next_attempt(self, model: ModelAdapter) -> ScheduledAttempt | None:
+        self._current_model = model
         while self._mode == "heuristic":
             if all(self._done):
                 self._mode = "coverage"
                 self._coverage_iterator = iter(self._cover(model))
                 break
             index = self._phase
-            if self._done[index] or self._used >= self.phase_quantum:
+            if self._done[index] or self._used >= self._turn_quantum:
                 self._advance()
                 continue
             if index in self._nodes:
@@ -173,9 +185,17 @@ class StatefulScheduler:
                 )
             else:
                 if self._generators[index] is None:
-                    self._generators[index] = iter(
-                        timed_candidates(self._state.passes[index], model)
-                    )
+                    reduction_pass = self._state.passes[index]
+                    if self._bypass_hint is not None and hasattr(
+                        reduction_pass, "generate_from_cursor"
+                    ):
+                        size, anchor_id = self._bypass_hint
+                        self._bypass_hint = None
+                        self._generators[index] = iter(
+                            reduction_pass.generate_from_cursor(model, size, anchor_id)
+                        )
+                    else:
+                        self._generators[index] = iter(timed_candidates(reduction_pass, model))
                 try:
                     candidate = next(self._generators[index])
                 except StopIteration:
@@ -201,6 +221,13 @@ class StatefulScheduler:
         self._state.record(attempt, feedback)
         if accepted_model is None:
             return
+        major_cut = (
+            hasattr(attempt.reduction_pass, "generate_from_cursor")
+            and feedback.candidate_cost is not None
+            and feedback.base_cost.node_count - feedback.candidate_cost.node_count >= 2
+        )
+        self._bypass_hint = bypass_cursor_hint(self._current_model, accepted_model, attempt)
+        self._current_model = accepted_model
         self._state.accept(accepted_model)
         for index, cursor in self._nodes.items():
             hint = attempt if attempt.pass_index == index and attempt.scale is not None else None
@@ -213,8 +240,14 @@ class StatefulScheduler:
         if self._mode == "coverage":
             self._phase = attempt.pass_index
             self._used = 1
+            self._turn_quantum = self.phase_quantum
+        elif major_cut:
+            self._phase = attempt.pass_index
+            self._used = 0
+            self._turn_quantum = self.phase_quantum * 2
         elif attempt.cursor_state is not None:
             self._phase, self._used = attempt.cursor_state
+            self._turn_quantum = self.phase_quantum
         self._mode = "heuristic"
 
     def coverage(self):

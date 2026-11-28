@@ -56,10 +56,14 @@ class PassRotation:
             if is_effective:
                 self.pass_failures[key] = self.pass_failures.get(key, 0) + 1
 
-    def accepted(self):
+    def accepted(self, *, pass_index: int | None = None, turn_budget: int | None = None):
         self.pass_failures.clear()
         self.pass_total_rejections.clear()
         self.pass_states.clear()
+        if pass_index is not None:
+            self.turn_pass = pass_index
+            self.turn_used = 0
+            self.turn_budget = turn_budget
 
     def candidates(self, model, stage, *, passes, generate, quantum, limit):
         indices = list(range(len(passes)))

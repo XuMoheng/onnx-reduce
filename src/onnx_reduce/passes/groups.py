@@ -24,6 +24,15 @@ def partition_sizes(count: int) -> tuple[int, ...]:
     return tuple(dict.fromkeys(sizes))
 
 
+def search_partition_sizes(count: int) -> tuple[int, ...]:
+    """Coarse-to-fine granularities; on large graphs (>64), keep coarse (>=N/8) plus singletons."""
+    sizes = partition_sizes(count)
+    if count <= 64:
+        return sizes
+    floor = max(2, count // 8)
+    return tuple(size for size in sizes if size == 1 or size >= floor)
+
+
 def contiguous_partitions(count: int, size: int) -> Iterator[tuple[int, ...]]:
     """Yield contiguous index chunks of at most ``size`` covering ``range(count)``."""
     for start in range(0, count, size):

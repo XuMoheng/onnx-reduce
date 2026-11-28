@@ -111,13 +111,13 @@ class CombinationsPass:
         if self.depth < 2 or not self.limit or not supports_rewrites(model):
             return
         count = model.node_count
-        related = topology_groups(model, self.depth, self.limit)
+        limit = min(self.limit, 48) if count > 80 else self.limit
+        related = topology_groups(model, self.depth, limit)
         groups = interleave(
-            balanced_groups(count, size, self.limit, related) for size in range(2, self.depth + 1)
+            balanced_groups(count, size, limit, related) for size in range(2, self.depth + 1)
         )
         yield from (
-            Candidate((DeleteNodes(indices), CleanupGraph()))
-            for indices in islice(groups, self.limit)
+            Candidate((DeleteNodes(indices), CleanupGraph())) for indices in islice(groups, limit)
         )
         if hasattr(model, "candidate_snapshot"):
             bypass_stream = (
@@ -126,37 +126,37 @@ class CombinationsPass:
             )
         else:
             bypass_stream = (c.edits[0] for c in rewrite_candidates(model, "bypass"))
-        edits = dispersed_pool(bypass_stream, self.limit)
+        edits = dispersed_pool(bypass_stream, limit)
 
         def paths(size):
-            for indices in balanced_groups(len(edits), size, self.limit):
+            for indices in balanced_groups(len(edits), size, limit):
                 group = tuple(edits[i] for i in indices)
                 if len({e.index for e in group}) == size:
                     yield Candidate((*sorted(group, key=lambda e: -e.index), CleanupGraph()))
 
-        yield from islice(interleave(paths(size) for size in range(2, self.depth + 1)), self.limit)
+        yield from islice(interleave(paths(size) for size in range(2, self.depth + 1)), limit)
         pools = [
-            dispersed_pool((c.edits[0] for c in rewrite_candidates(model, kind)), self.limit)
+            dispersed_pool((c.edits[0] for c in rewrite_candidates(model, kind)), limit)
             for kind in ("attributes", "tensors")
         ]
         yield from islice(
             interleave(
                 (
                     Candidate((partner, bypass, CleanupGraph()))
-                    for partner, bypass in balanced_product(pool, edits, self.limit)
+                    for partner, bypass in balanced_product(pool, edits, limit)
                 )
                 for pool in pools
             ),
-            self.limit,
+            limit,
         )
         nodes = tuple(spread_indices(count))
         yield from islice(
             interleave(
                 (
                     Candidate((partner, DeleteNodes((index,)), CleanupGraph()))
-                    for partner, index in balanced_product(pool, nodes, self.limit)
+                    for partner, index in balanced_product(pool, nodes, limit)
                 )
                 for pool in pools
             ),
-            self.limit,
+            limit,
         )

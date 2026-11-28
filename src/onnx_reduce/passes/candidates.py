@@ -224,13 +224,34 @@ def bypass_batch_candidates(proto, *, sites=None, graph=None, graph_path=()):
                         CleanupGraph(),
                     )
                 )
-    for chunk in deletion_groups(sites):
-        if len(chunk) < 2 or chunk in seen:
-            continue
-        seen.add(chunk)
-        yield Candidate(
+
+    def _emit_batch(chunk):
+        return Candidate(
             (*(BypassNode(i, inp, graph_path) for i, inp in reversed(chunk)), CleanupGraph())
         )
+
+    min_chunk = max(2, len(sites) // 8) if len(sites) > 64 else 2
+    groups = deletion_groups(sites)
+    emitted_groups = 0
+    strided_emitted = False
+    for chunk in groups:
+        if len(chunk) < min_chunk:
+            break
+        if chunk in seen:
+            continue
+        seen.add(chunk)
+        emitted_groups += 1
+        yield _emit_batch(chunk)
+        if not strided_emitted and emitted_groups >= 3 and len(sites) >= 16:
+            strided_emitted = True
+            for stride in (5, 3, 2):
+                if len(sites) % stride != 0:
+                    continue
+                for rem in range(stride):
+                    strided = tuple(sites[idx] for idx in range(len(sites)) if idx % stride != rem)
+                    if len(strided) >= 2 and strided not in seen:
+                        seen.add(strided)
+                        yield _emit_batch(strided)
 
 
 def attribute_batch_candidates(proto, *, edits=None):

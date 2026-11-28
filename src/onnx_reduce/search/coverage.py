@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from onnx_reduce.edits import DeleteNodes
 from onnx_reduce.passes.base import NodeSearchPass, ReductionPass
-from onnx_reduce.passes.groups import partition_sizes
+from onnx_reduce.passes.groups import search_partition_sizes
 from onnx_reduce.performance import measured, timed_candidates
 from onnx_reduce.preparation import edit_key
 from onnx_reduce.search.regions import NodeRegion, graph_regions, region_choices
@@ -39,7 +39,10 @@ def iter_coverage(passes, model, version, digest, *, include_regions=False):
             yield ScheduledAttempt(candidate, reduction_pass, index, version, digest, **metadata)
     for index in node_passes:
         reduction_pass = passes[index]
-        for size in partition_sizes(len(model.node_ids)):
+        node_count = len(model.node_ids)
+        for size in search_partition_sizes(node_count):
+            if node_count > 64 and size == 1:
+                continue
             for ids in reduction_pass.node_regions(model, size):
                 candidate = NodeRegion(ids).candidate(model, "keep", digest)
                 if candidate is not None:
