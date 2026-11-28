@@ -7,12 +7,13 @@ onnx-reduce 在保留用户指定故障的前提下，缩减 ONNX 模型。以�
 
 ```text
 docs/
-├── README.md           文档导航（本页）
-├── usage.md            使用指南
-├── architecture.md     架构说明
-├── troubleshooting.md  排障指南
-├── performance/        当前结论、可复现实验与重构对照
-└── history/            历史批次设计、计划、实测与证据摘要
+├── README.md            文档导航（本页）
+├── usage.md             使用指南
+├── airgap-bug-report.md 离线 / 隔离环境最小复现与极简文本回传指南
+├── architecture.md      架构说明
+├── troubleshooting.md   排障指南
+├── performance/         当前结论、可复现实验与重构对照
+└── history/             历史批次设计、计划、实测与证据摘要
 ```
 
 ## 按任务阅读
@@ -21,6 +22,7 @@ docs/
 |---|---|
 | 安装并跑通第一个示例 | [项目 README](../README.md) |
 | 为自己的后端编写判定脚本、设置预算、确认结果 | [使用指南](usage.md) |
+| 在离线 / 隔离环境中缩减模型并提取极简文本报告 | [离线 / 隔离环境回传指南](airgap-bug-report.md) |
 | 理解候选如何生成、校验和接受，定位相关源码 | [架构说明](architecture.md) |
 | 排查无法启动、判定异常、最终复检失败或中断 | [排障指南](troubleshooting.md) |
 | 搭建开发环境、运行验证、提交贡献 | [贡献指南](../CONTRIBUTING.md) |
