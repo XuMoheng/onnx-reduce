@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import sys
 import textwrap
 import threading
@@ -93,7 +94,8 @@ def test_persistent_worker_recovers_from_timeout_crash_and_malformed_json(tmp_pa
             if mode == "hang":
                 time.sleep(10)
             elif mode == "crash":
-                os.kill(pid, signal.SIGSEGV)
+                # Platform crash reporters can keep a SIGSEGV process alive past the deadline.
+                os.kill(pid, signal.SIGTERM)
             elif mode == "bad_json":
                 sys.stdout.write("not-json\\n")
                 sys.stdout.flush()
@@ -118,7 +120,8 @@ def test_persistent_worker_recovers_from_timeout_crash_and_malformed_json(tmp_pa
 
         crashed = runner.observe("crash")
         assert crashed.outcome is FailureCheckResult.INTERESTING
-        assert crashed.returncode is not None and crashed.returncode < 0
+        assert crashed.returncode == -signal.SIGTERM
+        assert not crashed.timed_out
 
         after_crash = runner.observe("ok")
         assert after_crash.outcome is FailureCheckResult.INTERESTING
