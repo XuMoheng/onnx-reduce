@@ -28,7 +28,6 @@ from tests.integration.test_live_fragments import LiveReluCheck
 from tests.integration.test_sla import (
     check_valid_artifact,
     first_calls_at_most,
-    perf_gap,
     self_seconds,
 )
 
@@ -91,7 +90,7 @@ def test_time_budget_slow_oracle_reaches_five_nodes_without_fixed_point(
     ("case", "delay_s", "budget_s"),
     [
         ("residual", 0.04, 0.45),
-        ("active-weights", 0.035, 1.1),
+        ("active-weights", 0.035, 0.45),
     ],
 )
 def test_time_budget_exhaustion_still_delivers_five_node_witness(tmp_path, case, delay_s, budget_s):
@@ -296,25 +295,11 @@ def test_realistic_topologies_meet_five_node_anytime_hard_gate(
 @pytest.mark.parametrize(
     ("case", "scheduler_label", "require_fixed_point"),
     [
-        pytest.param(
-            "realistic-dag",
-            "legacy",
-            True,
-            marks=perf_gap(
-                "221->4 nodes reached at call 7, fixed-point coverage unfinished at 62 checks"
-            ),
-        ),
-        pytest.param(
-            "realistic-dag",
-            "staged",
-            True,
-            marks=perf_gap(
-                "221->4 nodes reached at call 7, fixed-point coverage unfinished at 62 checks"
-            ),
-        ),
+        ("realistic-dag", "legacy", True),
+        ("realistic-dag", "staged", True),
     ],
 )
-def test_realistic_topologies_remaining_perf_gaps(
+def test_realistic_topologies_reach_exact_minimum_and_fixed_point(
     tmp_path, case, scheduler_label, require_fixed_point
 ):
     """Independent strict xfail trackers for realistic SLA gaps not yet closed."""
@@ -356,7 +341,8 @@ def test_sla_bench_ci_gate_passes_and_emits_anytime_and_complete_metrics(tmp_pat
     for row in rows:
         assert row["final"]["node_count"] <= REDUCIBLE_NODE_LIMIT
         assert row["first_le5_calls"] is not None
+        assert row["calls_gate_ok"] is True
         assert row["anytime_sla_target"] is True
         assert row["anytime_sla_limit"] is True
-        assert set(row["anytime_projected_seconds"]) == {"0.5", "1.0", "2.0"}
-        assert set(row["complete_projected_seconds"]) == {"0.5", "1.0", "2.0"}
+        assert set(row["anytime_projected_seconds"]) == {"1.0", "2.0", "5.0", "10.0"}
+        assert set(row["complete_projected_seconds"]) == {"1.0", "2.0", "5.0", "10.0"}

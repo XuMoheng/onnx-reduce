@@ -115,7 +115,7 @@ def bypass_sites(proto, *, graph=None) -> tuple[tuple[int, int], ...]:
     if graph is None:
         graph = proto.graph
     nodes = graph.node
-    if len(nodes) < 2:
+    if not nodes:
         return ()
     types = {}
     for info in chain(graph.input, graph.value_info, graph.output):
@@ -277,10 +277,48 @@ def subgraph_candidates(proto, *, stage=None):
                 yield Candidate((DeleteSubgraphNodes(path, indices),))
 
 
+def _shape_param_names(graph):
+    names = set()
+    for node in graph.node:
+        if node.domain not in {"", "ai.onnx"}:
+            continue
+        if (
+            node.op_type
+            in {
+                "Reshape",
+                "Expand",
+                "Tile",
+                "Unsqueeze",
+                "Squeeze",
+                "ReduceSum",
+                "ReduceMean",
+                "ReduceMax",
+                "ReduceMin",
+                "ReduceProd",
+                "ReduceL1",
+                "ReduceL2",
+                "ReduceLogSum",
+                "ReduceLogSumExp",
+                "ReduceSumSquare",
+            }
+            and len(node.input) > 1
+            and node.input[1]
+        ):
+            names.add(node.input[1])
+        elif node.op_type == "ConstantOfShape" and node.input and node.input[0]:
+            names.add(node.input[0])
+        elif node.op_type == "Slice" and len(node.input) >= 3:
+            names.update(name for name in node.input[1:5] if name)
+    return names
+
+
 def tensor_candidates(proto):
     dimensions = set()
     for _, graph in walk_graphs(proto):
+        shape_params = _shape_param_names(graph)
         for tensor in tensors(graph):
+            if tensor.name in shape_params:
+                continue
             dimensions.update(d for d in tensor.dims if d > 1)
         for value in graph.input:
             dimensions.update(

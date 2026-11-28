@@ -20,8 +20,8 @@ def default_passes(*, combination_depth=2, combination_limit=256) -> tuple[Reduc
 
     return (
         CompactFragmentsPass(),
-        ProbeFragmentsPass(),
         DropOutputsPass(),
+        ProbeFragmentsPass(),
         RemoveUnusedPass(),
         # Retain the early probes for large graphs. On a small witness, finish
         # dimension reductions before restart-on-accept replays deletion scans.

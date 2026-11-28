@@ -3,8 +3,8 @@
 from collections import deque
 from itertools import combinations, islice
 
-from onnx_reduce.edits import Candidate, CleanupGraph, DeleteNodes
-from onnx_reduce.passes.candidates import rewrite_candidates, supports_rewrites
+from onnx_reduce.edits import BypassNode, Candidate, CleanupGraph, DeleteNodes
+from onnx_reduce.passes.candidates import bypass_sites, rewrite_candidates, supports_rewrites
 
 
 def interleave(streams):
@@ -54,7 +54,7 @@ def balanced_groups(count, size, limit, related=()):
                 if len(group) == size:
                     yield group
         # Small graphs can afford a complete fallback; large graphs remain bounded.
-        yield from islice(combinations(anchors, size), limit)
+        yield from islice((tuple(sorted(group)) for group in combinations(anchors, size)), limit)
 
     hints = (tuple(sorted(group)) for group in related if len(group) == size)
     seen = set()
@@ -119,9 +119,14 @@ class CombinationsPass:
             Candidate((DeleteNodes(indices), CleanupGraph()))
             for indices in islice(groups, self.limit)
         )
-        edits = dispersed_pool(
-            (c.edits[0] for c in rewrite_candidates(model, "bypass")), self.limit
-        )
+        if hasattr(model, "candidate_snapshot"):
+            bypass_stream = (
+                BypassNode(index, input_index)
+                for index, input_index in bypass_sites(model.candidate_snapshot())
+            )
+        else:
+            bypass_stream = (c.edits[0] for c in rewrite_candidates(model, "bypass"))
+        edits = dispersed_pool(bypass_stream, self.limit)
 
         def paths(size):
             for indices in balanced_groups(len(edits), size, self.limit):

@@ -235,10 +235,10 @@ class CompactFragmentsPass:
                 ]
                 for i in rare:
                     bypasses.pop(i, None)
-                boundaries = list(reversed(rare))
+                boundaries = rare
 
         # Diverse anchors, prioritizing rare boundary ops so a rare interior sink
-        # (e.g. keepdims=1 ReduceSum) is tried before repeated block boundaries.
+        # (e.g. keepdims=1 ReduceSum or residual Add) is tried first.
         boundary_counts = Counter((nodes[i].domain, nodes[i].op_type) for i in boundaries)
         rare_boundaries = [
             i
@@ -271,7 +271,7 @@ class CompactFragmentsPass:
                     if len(removed) < self.max_bypasses:
                         removed.add(index)
                         pending.append(nodes[index].input[bypasses[index]])
-                    else:
+                    elif len(selected) < 2:
                         # Cut cleanly at the bypass limit instead of dropping the anchor.
                         selected.add(index)
                 else:

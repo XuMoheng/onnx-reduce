@@ -74,38 +74,40 @@ SCHEDULER_PROFILES = {
     "staged-fast": ("staged", "fast"),
 }
 
-# Curated fast, deterministic CI gate matrix enforcing <=5 nodes and <=120s/300s Anytime SLA.
-CI_GATE_MATRIX = (
-    ("single", "legacy"),
-    ("single", "staged-fast"),
-    ("double", "legacy"),
-    ("double", "staged-fast"),
-    ("double", "staged"),
-    ("residual", "legacy"),
-    ("residual", "staged-fast"),
-    ("shape", "legacy"),
-    ("shape", "staged-fast"),
-    ("cleanup", "legacy"),
-    ("large-weight", "legacy"),
-    ("transformer", "legacy"),
-    ("transformer", "staged-fast"),
-    ("realistic-dag", "legacy"),
-    ("realistic-dag", "staged-fast"),
-    ("realistic-dag-large", "legacy"),
-    ("realistic-dag-large", "staged-fast"),
-    ("active-weights", "legacy"),
-    ("active-weights", "staged-fast"),
-    ("dynamic-unannotated", "legacy"),
-    ("dynamic-unannotated", "staged-fast"),
-    ("large-control-flow", "legacy"),
-    ("large-control-flow", "staged-fast"),
-    ("large-loop", "legacy"),
-    ("large-loop", "staged-fast"),
-    ("large-scan", "legacy"),
-    ("large-scan", "staged-fast"),
-    ("noisy-multi-output", "legacy"),
-    ("noisy-multi-output", "staged-fast"),
-)
+# Curated fast, deterministic CI gate matrix:
+# (case, scheduler_label) -> (max_first_le5_calls, max_total_calls) at check_workers=1.
+CI_GATE_CALL_CAPS = {
+    ("single", "legacy"): (4, 16),
+    ("single", "staged-fast"): (4, 16),
+    ("double", "legacy"): (14, 24),
+    ("double", "staged-fast"): (12, 24),
+    ("double", "staged"): (12, 24),
+    ("residual", "legacy"): (4, 32),
+    ("residual", "staged-fast"): (4, 32),
+    ("shape", "legacy"): (10, 22),
+    ("shape", "staged-fast"): (10, 22),
+    ("cleanup", "legacy"): (4, 12),
+    ("large-weight", "legacy"): (4, 8),
+    ("transformer", "legacy"): (4, 32),
+    ("transformer", "staged-fast"): (4, 32),
+    ("realistic-dag", "legacy"): (10, 62),
+    ("realistic-dag", "staged-fast"): (10, 62),
+    ("realistic-dag-large", "legacy"): (12, 62),
+    ("realistic-dag-large", "staged-fast"): (12, 62),
+    ("active-weights", "legacy"): (8, 30),
+    ("active-weights", "staged-fast"): (8, 32),
+    ("dynamic-unannotated", "legacy"): (16, 30),
+    ("dynamic-unannotated", "staged-fast"): (16, 32),
+    ("large-control-flow", "legacy"): (10, 12),
+    ("large-control-flow", "staged-fast"): (6, 12),
+    ("large-loop", "legacy"): (14, 20),
+    ("large-loop", "staged-fast"): (8, 18),
+    ("large-scan", "legacy"): (10, 14),
+    ("large-scan", "staged-fast"): (8, 14),
+    ("noisy-multi-output", "legacy"): (20, 62),
+    ("noisy-multi-output", "staged-fast"): (16, 62),
+}
+CI_GATE_MATRIX = tuple(CI_GATE_CALL_CAPS)
 
 
 def _live_nodes(graph):
@@ -723,13 +725,34 @@ def measure_case(case, scheduler_label, args, directory):
     complete_projections = {
         s: self_seconds + calls * s / args.check_workers for s in args.assumptions
     }
+    gate_assumptions = tuple(s for s in args.assumptions if s <= args.gate_check_seconds)
+    if not gate_assumptions:
+        gate_assumptions = (args.gate_check_seconds,)
     anytime_worst = (
-        max(*anytime_projections.values(), wall if args.real_worker else 0.0)
+        max(
+            *(self_seconds + first_le5_calls * s / args.check_workers for s in gate_assumptions),
+            wall if args.real_worker else 0.0,
+        )
         if anytime_ok
         else math.inf
     )
-    complete_worst = max(*complete_projections.values(), wall if args.real_worker else 0.0)
+    complete_worst = max(
+        *(self_seconds + calls * s / args.check_workers for s in gate_assumptions),
+        wall if args.real_worker else 0.0,
+    )
     self_ok = self_seconds < SELF_SECONDS_LIMIT
+    raw_caps = CI_GATE_CALL_CAPS.get((case, scheduler_label))
+    if raw_caps is not None:
+        worker_scale = args.check_workers if args.ci_gate and args.check_workers > 1 else 1
+        max_first_le5_calls = raw_caps[0] * (3 if worker_scale > 1 else 1)
+        max_total_calls = raw_caps[1] * worker_scale
+        calls_gate_ok = (
+            anytime_ok and first_le5_calls <= max_first_le5_calls and calls <= max_total_calls
+        )
+    else:
+        max_first_le5_calls = None
+        max_total_calls = cap
+        calls_gate_ok = anytime_ok and calls <= cap
     return {
         "case": case,
         "scheduler": scheduler_label,
@@ -740,7 +763,10 @@ def measure_case(case, scheduler_label, args, directory):
         "node_limit": node_limit,
         "first_min_calls": first_min_calls,
         "first_le5_calls": first_le5_calls,
+        "max_first_le5_calls": max_first_le5_calls,
         "total_calls": calls,
+        "max_total_calls": max_total_calls,
+        "calls_gate_ok": calls_gate_ok,
         "self_seconds": self_seconds,
         "wall_seconds": wall,
         "anytime_projected_seconds": anytime_projections,
@@ -782,7 +808,13 @@ def main(argv=None):
         "--assumed-check-seconds",
         dest="assumptions",
         type=lambda s: tuple(map(float, s.split(","))),
-        default="0.5,1.0,2.0",
+        default="1.0,2.0,5.0,10.0",
+    )
+    parser.add_argument(
+        "--gate-check-seconds",
+        type=float,
+        default=2.0,
+        help="Check duration used to enforce target/limit SLA seconds alongside call caps",
     )
     parser.add_argument("--target-seconds", type=float, default=120)
     parser.add_argument("--limit-seconds", type=float, default=300)
@@ -823,10 +855,9 @@ def main(argv=None):
 
     labels = " ".join(f"{s:>5g}s" for s in args.assumptions)
     print(
-        f"{'case/scheduler':32} {'nodes (<=lim)':16} {'<=5':>4} {'calls':>5} {'self':>6} "
-        f"{'any(' + labels + ')':>22} {'full(' + labels + ')':>22} "
-        f"ANY_{args.target_seconds:g}s ANY_{args.limit_seconds:g}s "
-        f"FULL_{args.limit_seconds:g}s minimality"
+        f"{'case/scheduler':32} {'nodes (<=lim)':15} {'<=5/cap':>8} {'tot/cap':>8} {'self':>5} "
+        f"{'any(' + labels + ')':>29} "
+        f"CALLS ANY_{args.target_seconds:g}s ANY_{args.limit_seconds:g}s minimality"
     )
     rows = []
     with TemporaryDirectory(prefix="onnx-reduce-sla-") as temporary:
@@ -836,15 +867,16 @@ def main(argv=None):
             old, new = row["original"], row["final"]
             nodes = f"{old['node_count']}->{new['node_count']} (<={row['node_limit']})"
             any_times = _fmt_projections(row["anytime_projected_seconds"].values())
-            full_times = _fmt_projections(row["complete_projected_seconds"].values())
+            le5_cap = row["max_first_le5_calls"]
+            le5_str = f"{row['first_le5_calls'] or '-'}/{le5_cap or '-'}"
+            tot_str = f"{row['total_calls']}/{row['max_total_calls']}"
             flags = " ".join(
-                f"{'PASS' if row[k] else 'FAIL':>8}"
-                for k in ("anytime_sla_target", "anytime_sla_limit", "complete_sla_limit")
+                f"{'PASS' if row[k] else 'FAIL':>6}"
+                for k in ("calls_gate_ok", "anytime_sla_target", "anytime_sla_limit")
             )
             print(
-                f"{case + '/' + scheduler:32} {nodes:16} {row['first_le5_calls'] or '-':>4} "
-                f"{row['total_calls']:5} {row['self_seconds']:6.2f} "
-                f"  {any_times}   {full_times} {flags} {row['minimality']}",
+                f"{case + '/' + scheduler:32} {nodes:15} {le5_str:>8} {tot_str:>8} "
+                f"{row['self_seconds']:5.2f}   {any_times} {flags} {row['minimality']}",
                 flush=True,
             )
     if args.json_out:
@@ -852,7 +884,12 @@ def main(argv=None):
     if args.ci_gate:
         return int(
             any(
-                not (r["anytime_sla_target"] and r["anytime_sla_limit"] and r["prepared"])
+                not (
+                    r["calls_gate_ok"]
+                    and r["anytime_sla_target"]
+                    and r["anytime_sla_limit"]
+                    and r["prepared"]
+                )
                 for r in rows
             )
         )

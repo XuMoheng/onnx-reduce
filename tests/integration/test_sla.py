@@ -103,21 +103,10 @@ def perf_gap(reason):
 @pytest.mark.parametrize(
     ("case", "scheduler"),
     [
-        *((case, scheduler) for case in ("single", "shape", "double") for scheduler in SCHEDULERS),
-        ("residual", "legacy"),
-        pytest.param(
-            "residual",
-            "stateful",
-            marks=perf_gap(
-                "3 nodes with 2 inputs after 32 checks, split intermediate boundary remains"
-            ),
-        ),
-        pytest.param(
-            "residual",
-            "staged",
-            marks=perf_gap(
-                "3-node minimum reached, extra coverage checks still exhaust the 32-call budget"
-            ),
+        *(
+            (case, scheduler)
+            for case in ("single", "shape", "double", "residual")
+            for scheduler in SCHEDULERS
         ),
         *(
             pytest.param(
@@ -460,7 +449,6 @@ def test_batch_bypass_removes_two_hundred_intermediate_nodes(tmp_path):
     check_fixed_point(report, 40)
 
 
-@perf_gap("4-node minimum reached, 25 fragment checks leave fixed-point coverage unfinished at 32")
 def test_transformer_like_residual_blocks_leave_four_node_compiler_witness(tmp_path):
     nodes = []
     current = "x"

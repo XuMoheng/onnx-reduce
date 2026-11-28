@@ -62,6 +62,14 @@ class ShrinkTensorsPass:
     def generate(self, model):
         yield from rewrite_candidates(model, "tensors")
 
+    def generate_stage(self, model, stage):
+        if stage == "cleanup":
+            return
+        # On compact witnesses (<=8 nodes), shrink dimensions in coarse stage before
+        # repeated deletion/extraction sweeps; on large graphs, defer to fine stage.
+        if (stage == "coarse") == (model.node_count <= 8):
+            yield from self.generate(model)
+
 
 class ReduceSubgraphsPass:
     name = "reduce_subgraphs"

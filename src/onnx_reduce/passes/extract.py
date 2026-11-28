@@ -33,10 +33,51 @@ class ExtractNodesPass:
                 items[0],
             ),
         )
-        groups = ((items[0],) for items in representatives)
+        producers_map = {name: i for i, node in enumerate(nodes) for name in node.output if name}
+
+        def _rare_groups():
+            deferred_pairs = []
+            seen_singletons = set()
+            for items in representatives:
+                if len(items) > 1 and deferred_pairs:
+                    yield from deferred_pairs
+                    deferred_pairs.clear()
+                idx = items[0]
+                if count >= 8 and len(items) == 1:
+                    shape_inputs = set(_shape_input_names(nodes[idx]))
+                    upstream = [
+                        producers_map[name]
+                        for name in nodes[idx].input
+                        if name
+                        and name not in shape_inputs
+                        and name in producers_map
+                        and producers_map[name] != idx
+                    ]
+                    rare_up = [
+                        u
+                        for u in upstream
+                        if len(families[(nodes[u].domain, nodes[u].op_type)]) == 1
+                    ]
+                    if len(rare_up) == 1 and rare_up[0] in seen_singletons:
+                        yield tuple(sorted((rare_up[0], idx)))
+                        yield (idx,)
+                        seen_singletons.add(idx)
+                        continue
+                    yield (idx,)
+                    seen_singletons.add(idx)
+                    if len(rare_up) == 1:
+                        yield tuple(sorted((rare_up[0], idx)))
+                    elif len(upstream) == 1:
+                        deferred_pairs.append(tuple(sorted((upstream[0], idx))))
+                else:
+                    yield (idx,)
+                    seen_singletons.add(idx)
+            yield from deferred_pairs
+
+        groups = _rare_groups()
 
         def _cone_and_pair_groups():
-            if count < 4:
+            if count < 8:
                 return
             producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
             consumers = defaultdict(list)
@@ -72,6 +113,13 @@ class ExtractNodesPass:
             # Prefer genuinely rare anchor families (frequency < count / 2) for cone/pair slices.
             rare = [items[0] for items in representatives[:4] if len(items) * 2 < count]
             for anchor in rare[:2]:
+                upstream = [
+                    producers[name]
+                    for name in nodes[anchor].input
+                    if name and name in producers and producers[name] != anchor
+                ]
+                if len(upstream) == 1:
+                    yield tuple(sorted((upstream[0], anchor)))
                 cone = tuple(sorted(ancestors(anchor)))
                 if 1 < len(cone) < count:
                     yield cone
@@ -104,9 +152,8 @@ class ExtractNodesPass:
             for group in pair:
                 if group and group not in seen:
                     seen.add(group)
-                    priority = (
-                        len(group) == 1
-                        and len(families[(nodes[group[0]].domain, nodes[group[0]].op_type)]) == 1
+                    priority = len(group) <= 2 and all(
+                        len(families[(nodes[i].domain, nodes[i].op_type)]) == 1 for i in group
                     )
                     yield group, priority
 
@@ -127,6 +174,19 @@ class ExtractNodesPass:
         regions = 0
         half = max(1, len(graph.node) // 2)
         region_quantum = (len(graph.node) + half - 1) // half
+        graph_outputs = {v.name for v in graph.output}
+        live_indices = set()
+        pending_live = list(graph_outputs)
+        seen_live = set(pending_live)
+        while pending_live:
+            name = pending_live.pop()
+            src = producers.get(name)
+            if src is not None and src not in live_indices:
+                live_indices.add(src)
+                for inp in graph.node[src].input:
+                    if inp and inp not in seen_live:
+                        seen_live.add(inp)
+                        pending_live.append(inp)
         for group, priority in self._groups(graph.node):
             selected = set(group)
             materialize = any(
@@ -157,6 +217,7 @@ class ExtractNodesPass:
                     (priority and not graph.input and weights)
                     or any(
                         name
+                        and name in producers
                         and name not in weights
                         and _small_concrete_spec(infos.get(name)) is not None
                         for name in node.input
@@ -167,14 +228,23 @@ class ExtractNodesPass:
                         yield Candidate((edit,))
                     else:
                         pending.append(edit)
-            else:
+            elif len(group) >= half:
                 regions += 1
             for outputs in variants:
-                if (
-                    len(group) > 1
-                    or (len(outputs) if outputs is not None else len(names))
-                    == required_node_outputs
-                ):
+                if len(group) == 1:
+                    allow_alias = (
+                        group[0] in live_indices
+                        and (len(outputs) if outputs is not None else len(names))
+                        == required_node_outputs
+                    )
+                else:
+                    # On tiny <=4-node witnesses, skip redundant input-only aliasing
+                    # when the fragment already keeps a graph output (covered by DeleteNodes).
+                    keeps_output = any(
+                        out in graph_outputs for i in group for out in graph.node[i].output
+                    )
+                    allow_alias = not (len(graph.node) <= 4 and keeps_output)
+                if allow_alias:
                     edit = ExtractNodes(group, outputs=outputs, preserve_interface=True)
                     if priority:
                         yield Candidate((edit,))
@@ -203,7 +273,7 @@ class ProbeFragmentsPass:
     """A bounded early opportunity; full enumeration remains a later pass."""
 
     name = "probe_fragments"
-    limit = 16
+    limit = 8
 
     def generate(self, model):
         yield from islice(ExtractNodesPass().generate(model), self.limit)
