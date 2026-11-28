@@ -86,20 +86,8 @@ def perf_gap(reason):
                 "169 of 300 nodes after 120 checks, interval probes and deletions dominate"
             ),
         ),
-        pytest.param(
-            "double",
-            "stateful",
-            marks=perf_gap(
-                "19 of 300 nodes after 120 checks, bypass and combination coverage exhaust budget"
-            ),
-        ),
-        pytest.param(
-            "double",
-            "staged",
-            marks=perf_gap(
-                "2 nodes but 2 inputs/outputs and unproven after 120 checks, disconnected fragment accepted"
-            ),
-        ),
+        ("double", "stateful"),
+        ("double", "staged"),
         ("residual", "legacy"),
         pytest.param(
             "residual",

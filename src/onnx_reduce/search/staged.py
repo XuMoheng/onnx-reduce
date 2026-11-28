@@ -69,11 +69,16 @@ class StagedScheduler:
 
     @property
     def allows_check_lookahead(self):
-        return self._finalizer is not None or (
-            self.stage == "regions"
-            and not self._cleanup_pending
-            and self._progress.without_accept + 1 < self.no_progress_limit
+        if self._finalizer is not None:
+            return True
+        if self._cleanup_pending:
+            return False
+        limit = (
+            self.deep_no_progress_limit
+            if self.stage == "deep" and self.no_progress_limit
+            else self.no_progress_limit
         )
+        return self._progress.without_accept + 1 < limit
 
     def _one_pass(self, model, stage, index):
         reduction_pass = self._state.passes[index]
@@ -238,13 +243,22 @@ class StagedScheduler:
     @measured("scheduler")
     def observe(self, attempt, feedback, accepted_model=None):
         self._state.record(attempt, feedback)
-        if self._finalizer is None:
-            self._rotation.observe(attempt, feedback, len(self._state.passes), self.pass_quantum)
-        else:
+        is_finalization = attempt.stage == "finalization"
+        if is_finalization:
             self._finalizer.observe(feedback, accepted_model)
+        else:
+            self._rotation.observe(attempt, feedback, len(self._state.passes), self.pass_quantum)
         if accepted_model is None:
-            self._progress.rejected(attempt.stage)
+            if attempt.stage == self.stage:
+                self._progress.rejected(attempt.stage)
             return
+        if not is_finalization and attempt.stage in self.stages:
+            target_index = self.stages.index(attempt.stage)
+            if self._progress.index > target_index:
+                self._finalizer = None
+                self._progress.index = target_index
+                for cleared in self.stages[target_index:]:
+                    self._progress.ends.pop(cleared, None)
         self._state.accept(accepted_model)
         self._rotation.accepted()
         for cursor in self._fine_cursors.values():
@@ -268,7 +282,7 @@ class StagedScheduler:
         self._progress.accepted(attempt.stage, feedback)
         self._iterator = None
         self._cleanup_iterator = None
-        if self._finalizer is not None:
+        if is_finalization:
             return
         if attempt.stage != "cleanup" and any(
             isinstance(edit, DeleteNodes) for edit in attempt.candidate.edits

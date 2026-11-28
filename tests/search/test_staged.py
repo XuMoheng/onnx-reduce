@@ -537,3 +537,48 @@ def test_module_keep_candidate_reduces_noncontiguous_coupled_nodes(tmp_path):
         for row in rows(report)
     )
     assert report.minimality["status"] == "pass_fixed_point"
+
+
+def test_lookahead_crossing_into_finalization_keeps_coverage_and_rollback_sound():
+    """Prefetching across deep->finalization must not taint coverage or lose accepts."""
+
+    class OneEdit:
+        name = "one_edit"
+
+        def generate(self, model):
+            yield Candidate((DeleteNodes((0,)),))
+
+    model = OnnxModel.from_proto(chain_model(3, 1))
+
+    # Case 1: deep attempt finishes inconclusive after lookahead already created finalizer.
+    scheduler = StagedScheduler([OneEdit()], model)
+    a_fine = scheduler.next_attempt(model)
+    assert a_fine is not None and a_fine.stage == "fine"
+    scheduler.observe(a_fine, CandidateFeedback("not_interesting", model.cost()))
+    a_deep = scheduler.next_attempt(model)
+    a_fin = scheduler.next_attempt(model)
+    assert a_deep is not None and a_deep.stage == "deep"
+    assert a_fin is not None and a_fin.stage == "finalization"
+    scheduler.observe(a_deep, CandidateFeedback("inconclusive", model.cost()))
+    assert scheduler.coverage().inconclusive_candidate_count == 0
+    scheduler.observe(a_fin, CandidateFeedback("not_interesting", model.cost()))
+    assert scheduler.next_attempt(model) is None
+    assert scheduler.coverage().completed
+    assert scheduler.coverage().inconclusive_candidate_count == 0
+
+    # Case 2: deep attempt is accepted after lookahead already created finalizer.
+    scheduler2 = StagedScheduler([OneEdit()], model)
+    a_fine2 = scheduler2.next_attempt(model)
+    scheduler2.observe(a_fine2, CandidateFeedback("not_interesting", model.cost()))
+    a_deep2 = scheduler2.next_attempt(model)
+    a_fin2 = scheduler2.next_attempt(model)
+    assert a_deep2 is not None and a_deep2.stage == "deep"
+    assert a_fin2 is not None and a_fin2.stage == "finalization"
+    changed = model.apply_candidate(a_deep2.candidate)
+    scheduler2.observe(
+        a_deep2, CandidateFeedback("accepted", model.cost(), changed.cost()), changed
+    )
+    assert scheduler2.stage == "deep"
+    assert scheduler2._finalizer is None
+    a_next = scheduler2.next_attempt(changed)
+    assert a_next is not None and a_next.stage == "deep"

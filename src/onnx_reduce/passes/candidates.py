@@ -68,6 +68,47 @@ def _value_type_key(info):
     return elem_type, dims
 
 
+_UNSAFE_UNTYPED_BYPASS_OPS = frozenset(
+    {
+        "AveragePool",
+        "Cast",
+        "Concat",
+        "Conv",
+        "ConvTranspose",
+        "Expand",
+        "Flatten",
+        "Gather",
+        "GatherElements",
+        "GatherND",
+        "Gemm",
+        "GlobalAveragePool",
+        "GlobalMaxPool",
+        "MatMul",
+        "MaxPool",
+        "Pad",
+        "ReduceL1",
+        "ReduceL2",
+        "ReduceLogSum",
+        "ReduceLogSumExp",
+        "ReduceMax",
+        "ReduceMean",
+        "ReduceMin",
+        "ReduceProd",
+        "ReduceSum",
+        "ReduceSumSquare",
+        "Reshape",
+        "Resize",
+        "Shape",
+        "Slice",
+        "Split",
+        "Squeeze",
+        "Tile",
+        "Transpose",
+        "Unsqueeze",
+    }
+)
+
+
 def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
     """Select one compatible dataflow bypass input per main-graph node for batching."""
     graph = proto.graph
@@ -101,6 +142,9 @@ def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
             continue
         out = node.output[0]
         out_type = types.get(out)
+        shape_changing = (
+            node.domain in {"", "ai.onnx"} and node.op_type in _UNSAFE_UNTYPED_BYPASS_OPS
+        )
         choices = []
         for input_index, name in enumerate(node.input):
             if not name or name == out or (out in outputs and name in outputs):
@@ -118,6 +162,10 @@ def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
                     if out_type[1] != inp_type[1]:
                         continue
                     shape_rank = 0
+                elif shape_changing:
+                    continue
+            elif shape_changing:
+                continue
             choices.append((name in constants, shape_rank, input_index))
         if choices:
             sites.append((index, min(choices)[2]))
@@ -130,9 +178,20 @@ def bypass_batch_candidates(proto, *, sites=None):
         sites = bypass_sites(proto)
     if len(sites) < 2:
         return
+    nodes = proto.graph.node
+    identities = tuple(
+        (i, inp)
+        for i, inp in sites
+        if nodes[i].domain in {"", "ai.onnx"} and nodes[i].op_type == "Identity"
+    )
+    seen = set()
+    if len(identities) >= 2:
+        seen.add(identities)
+        yield Candidate((*(BypassNode(i, inp) for i, inp in reversed(identities)), CleanupGraph()))
     for chunk in deletion_groups(sites):
-        if len(chunk) < 2:
+        if len(chunk) < 2 or chunk in seen:
             continue
+        seen.add(chunk)
         yield Candidate((*(BypassNode(i, inp) for i, inp in reversed(chunk)), CleanupGraph()))
 
 

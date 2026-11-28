@@ -13,6 +13,7 @@ from onnx_reduce.passes.groups import deletion_groups, is_coarse
 class DropOutputsPass:
     name = "drop_outputs"
     requires_node_ids = False
+    coarse_singleton_limit = 8
 
     def removal_groups(self, model):
         yield RemovalGroup(
@@ -27,7 +28,9 @@ class DropOutputsPass:
     def generate_stage(self, model: Any, stage: str) -> Iterator[Candidate]:
         if stage == "cleanup":
             return
+        total = len(model.output_names)
+        include_singletons = 2 <= total <= self.coarse_singleton_limit
         for candidate in self.generate(model):
-            coarse = is_coarse(len(candidate.edits[0].names), len(model.output_names))
+            coarse = include_singletons or is_coarse(len(candidate.edits[0].names), total)
             if coarse == (stage == "coarse"):
                 yield candidate
