@@ -13,6 +13,7 @@ import statistics
 import subprocess
 import sys
 import time
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 # Allow a source checkout without installation, also in spawned workers.
@@ -20,7 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import onnx
-import onnxscript
 from onnx import TensorProto, helper
 
 from onnx_reduce.config import EngineConfig
@@ -529,12 +529,16 @@ def main():
                     )
                 summaries.append(summary)
             comparisons.extend(scheduler_comparisons(group))
+    try:
+        onnxscript_version = version("onnxscript")
+    except PackageNotFoundError:
+        onnxscript_version = None
     payload = {
         "environment": {
             "python": sys.version,
             "platform": platform.platform(),
             "onnx": onnx.__version__,
-            "onnxscript": onnxscript.__version__,
+            "onnxscript": onnxscript_version,
             "python_executable": sys.executable,
             "cpu_count": os.cpu_count(),
             "source_sha256": {

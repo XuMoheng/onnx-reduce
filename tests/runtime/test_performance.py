@@ -4,15 +4,21 @@ import json
 from itertools import pairwise
 from pathlib import Path
 
+import onnx
 import pytest
 
 from onnx_reduce import performance
-from onnx_reduce.edits import Candidate, DeleteNodes, DropInputs
+from onnx_reduce.config import ExecutionConfig
+from onnx_reduce.edits import Candidate, DeleteNodes, DropInputs, ExtractNodes
 from onnx_reduce.engine import EngineConfig, InitialNotInteresting, ReductionEngine
+from onnx_reduce.failure_check.evaluator import Evaluator
 from onnx_reduce.model import OnnxModel
 from onnx_reduce.performance import collect_performance, measure
+from onnx_reduce.preparation import PreparationCaches
+from onnx_reduce.runtime.budget import SearchBudget
+from onnx_reduce.runtime.candidate import CandidateExecutor
 from onnx_reduce.storage import atomic_write, write_text
-from tests.helpers import chain_model
+from tests.helpers import chain_model, tensor_value
 from tests.runtime.test_engine import NeverInteresting, ReluFailureCheck
 
 
@@ -204,3 +210,67 @@ def test_progress_compaction_preserves_endpoints_and_bounds_memory():
     assert stats.progress[0]["cost"]["node_count"] == 3000
     assert stats.progress[-1]["cost"]["node_count"] == 1
     assert stats.progress_compactions > 0
+
+
+def large_weight_proto():
+    proto = chain_model(1, 0)
+    size = 24 << 20
+    weight = onnx.helper.make_tensor(
+        "unused", onnx.TensorProto.UINT8, [size], bytes(size), raw=True
+    )
+    proto.graph.initializer.append(weight)
+    return proto
+
+
+def test_large_model_domain_scan_needs_no_serialization_or_hashing():
+    model = OnnxModel(large_weight_proto())
+    with collect_performance(True) as profile:
+        assert model.custom_domains() == ()
+    assert "serialization" not in profile.stages
+    assert "hash" not in profile.stages
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="PERF: uncached strict validation serializes the 24 MiB snapshot once via _payload",
+)
+def test_uncached_strict_validation_avoids_serializing_large_weights():
+    model = OnnxModel(large_weight_proto())
+    with collect_performance(True) as profile:
+        validation = model.validate("strict", use_cache=False)
+    assert validation.valid and validation.validation_mode == "strict", validation.reason
+    assert "hash" not in profile.stages
+    assert "serialization" not in profile.stages, profile.stages
+
+
+def test_structural_cost_rejection_skips_large_candidate_serialization(tmp_path):
+    proto = large_weight_proto()
+    weight = proto.graph.initializer[0]
+    elements = weight.dims[0] // 4
+    weight.data_type = onnx.TensorProto.FLOAT
+    weight.dims[:] = [elements, 1]
+    proto.graph.node[0].CopyFrom(onnx.helper.make_node("Concat", ["x", "x"], ["mid"], axis=0))
+    proto.graph.node.append(onnx.helper.make_node("Add", ["mid", "unused"], ["y"]))
+    proto.graph.value_info.append(tensor_value("mid", shape=(2,)))
+    proto.graph.output[0].CopyFrom(tensor_value("y", shape=(elements, 2)))
+    model = OnnxModel(proto)
+    assert model.validate("strict").valid
+    candidate = Candidate((ExtractNodes((1,)),), base_digest=model.canonical_hash())
+    evaluator = Evaluator(NeverInteresting(), tmp_path)
+    executor = CandidateExecutor(
+        config=ExecutionConfig(objective="tensors"),
+        validation_mode="strict",
+        evaluator=evaluator,
+        run_dir=tmp_path,
+        caches=PreparationCaches(True, "strict"),
+        budget=SearchBudget(1, None, None),
+    )
+    model.cost()
+    with collect_performance(True) as profile:
+        decision = executor.execute(model, candidate).feedback
+    assert decision.status == "not_cheaper"
+    assert decision.candidate_cost.tensor_elements == elements + 2
+    assert evaluator.calls == 0
+    assert "serialization" not in profile.stages
+    assert "hash" not in profile.stages
