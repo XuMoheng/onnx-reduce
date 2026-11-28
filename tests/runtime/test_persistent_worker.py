@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import textwrap
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 
 import onnx
+import pytest
 
 from onnx_reduce.cli import main
 from onnx_reduce.config import EngineConfig
@@ -82,7 +84,13 @@ def test_persistent_worker_reuses_process_and_classifies_results(tmp_path):
         assert "pid=" in obs1.stdout
 
 
-def test_persistent_worker_recovers_from_timeout_crash_and_malformed_json(tmp_path):
+@pytest.mark.parametrize("deny_group_signal", [False, True], ids=["normal", "exiting-group"])
+def test_persistent_worker_recovers_from_timeout_crash_and_malformed_json(
+    tmp_path, monkeypatch, deny_group_signal
+):
+    def deny_signal(pid, sig):
+        raise PermissionError("cannot signal exiting process group")
+
     script = write_worker(
         tmp_path,
         "flaky_worker.py",
@@ -118,7 +126,10 @@ def test_persistent_worker_recovers_from_timeout_crash_and_malformed_json(tmp_pa
         pid2 = after_timeout.stdout
         assert pid2 != pid1
 
-        crashed = runner.observe("crash")
+        with monkeypatch.context() as patch:
+            if deny_group_signal:
+                patch.setattr(os, "killpg", deny_signal)
+            crashed = runner.observe("crash")
         assert crashed.outcome is FailureCheckResult.INTERESTING
         assert crashed.returncode == -signal.SIGTERM
         assert not crashed.timed_out
