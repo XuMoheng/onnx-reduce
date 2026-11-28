@@ -38,6 +38,11 @@ jobs:
       - name: Run tests
         run: uv run --locked pytest -q
 
+      - name: Run SLA gate
+        run: |
+          uv run --locked python benchmarks/sla_bench.py --ci-gate
+          uv run --locked python benchmarks/sla_bench.py --ci-gate --check-workers 4
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15

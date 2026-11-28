@@ -34,7 +34,8 @@ def test_architectural_quality(tmp_path, scheduler, name, proto, ops):
     assert report.final.tensor_elements < report.original.tensor_elements
     assert report.artifact_recheck["outcome"] == "interesting"
     if name in {"if", "loop", "scan"}:
-        assert report.final.node_count < report.original.node_count
+        expected_nodes = {"if": 3, "loop": 2, "scan": 2}[name]
+        assert report.final.node_count == expected_nodes
         old_graphs = list(walk_graphs(source.to_proto()))
         new_graphs = list(walk_graphs(reduced.to_proto()))
         assert len(old_graphs) == len(new_graphs)

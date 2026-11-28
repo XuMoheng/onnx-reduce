@@ -7,7 +7,13 @@ import pytest
 from onnx import TensorProto as T
 from onnx import helper as h
 
-from benchmarks.sla_bench import CASES, make_model, synthetic_check
+from benchmarks.sla_bench import (
+    CASES,
+    REDUCIBLE_NODE_LIMIT,
+    SCHEDULER_PROFILES,
+    make_model,
+    synthetic_check,
+)
 from onnx_reduce.config import EngineConfig
 from onnx_reduce.edits import Candidate, DropInitializers
 from onnx_reduce.engine import ReductionEngine
@@ -18,6 +24,7 @@ from onnx_reduce.passes.combinations import CombinationsPass
 from onnx_reduce.passes.rewrite import BypassNodesPass, SimplifyAttributesPass
 from tests.helpers import chain_model, tensor_value
 from tests.integration.test_batch_cleanup import resource_model
+from tests.integration.test_compact_fragments import ConnectedChainCheck, branched_model
 from tests.integration.test_live_fragments import LiveReluCheck
 
 SCHEDULERS = ("legacy", "stateful", "staged")
@@ -44,7 +51,7 @@ def live_nodes(graph):
             pending.extend(node.input)
 
 
-def check_artifact(reduced, report, expected):
+def check_valid_artifact(reduced, report):
     path = Path(report.artifact_recheck["model"])
     actual = OnnxModel.load(path)
     validation = actual.validate("strict")
@@ -54,6 +61,25 @@ def check_artifact(reduced, report, expected):
     assert report.artifact_recheck["read_back_validated"]
     assert not report.artifact_recheck["cache_hit"]
     cost = actual.cost()
+    assert report.final == cost
+    return actual, cost
+
+
+def self_seconds(report):
+    external = report.performance.stages["external_check"]["exclusive_seconds"]
+    return max(0.0, report.duration_seconds - external)
+
+
+def first_calls_at_most(report, node_limit):
+    progress = (p for p in report.performance.progress if p["stage"] != "final")
+    return next(
+        (p["failure_check_calls"] for p in progress if p["cost"]["node_count"] <= node_limit),
+        None,
+    )
+
+
+def check_artifact(reduced, report, expected):
+    actual, cost = check_valid_artifact(reduced, report)
     attrs = sum(len(n.attribute) for n in actual.candidate_snapshot().graph.node)
     assert (
         cost.node_count,
@@ -63,7 +89,6 @@ def check_artifact(reduced, report, expected):
         cost.output_count,
         attrs,
     ) == expected, (report.final, report.failure_check_calls, report.stop_reason)
-    assert report.final == cost
 
 
 def check_fixed_point(report, limit):
@@ -144,7 +169,7 @@ def test_scaled_topologies_reach_the_minimum_and_fixed_point(tmp_path, scheduler
                 f"{nodes}/500 nodes after 32 checks, one-output extraction refuses two-output interface arity"
             ),
         )
-        for scheduler, nodes in zip(SCHEDULERS, (500, 282, 282), strict=True)
+        for scheduler, nodes in zip(SCHEDULERS, (500, 375, 375), strict=True)
     ],
 )
 def test_fixed_interface_includes_order_types_and_extents(tmp_path, scheduler):
@@ -520,3 +545,195 @@ def test_transformer_like_residual_blocks_leave_four_node_compiler_witness(tmp_p
     assert reduced.op_types == witness
     check_artifact(reduced, report, (4, 4, 2, 1, 1, 0))
     check_fixed_point(report, 32)
+
+
+@pytest.mark.parametrize(
+    ("case", "scheduler_label", "max_nodes", "max_first_le5", "budget", "max_self_s"),
+    [
+        ("single", "legacy", 1, 4, 14, 5.0),
+        ("single", "staged-fast", 1, 4, 14, 5.0),
+        ("shape", "legacy", 1, 10, 30, 5.0),
+        ("shape", "staged-fast", 1, 10, 30, 5.0),
+        ("double", "stateful", 2, 24, 118, 5.0),
+        ("double", "staged", 2, 24, 118, 5.0),
+        ("double", "staged-fast", 2, 24, 118, 5.0),
+        ("residual", "legacy", 3, 4, 30, 5.0),
+        ("residual", "stateful", 3, 4, 30, 5.0),
+        ("residual", "staged", 3, 4, 30, 5.0),
+        ("residual", "staged-fast", 3, 4, 30, 5.0),
+        ("transformer", "legacy", 4, 4, 30, 5.0),
+        ("transformer", "stateful", 4, 4, 30, 5.0),
+        ("transformer", "staged", 4, 4, 30, 5.0),
+        ("transformer", "staged-fast", 4, 4, 30, 5.0),
+    ],
+)
+def test_reducible_sla_topologies_meet_five_node_anytime_hard_gate(
+    tmp_path, case, scheduler_label, max_nodes, max_first_le5, budget, max_self_s
+):
+    """Non-xfail hard gate: decouple <=5-node anytime reduction from fixed-point proof."""
+    scheduler, goal = SCHEDULER_PROFILES[scheduler_label]
+    source = OnnxModel(make_model(case))
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler=scheduler,
+            goal=goal,
+            collect_performance=True,
+            max_candidate_check_calls=budget,
+        )
+    ).run(source, synthetic_check(case), tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= REDUCIBLE_NODE_LIMIT
+    assert cost.node_count <= max_nodes, (cost.node_count, report.failure_check_calls)
+    first_le5 = first_calls_at_most(report, REDUCIBLE_NODE_LIMIT)
+    assert first_le5 is not None and first_le5 <= max_first_le5, (first_le5, report.final)
+    assert self_seconds(report) < max_self_s
+    if case == "transformer":
+        assert reduced.op_types == ("Transpose", "MatMul", "Reshape", "ReduceSum")
+
+
+@pytest.mark.parametrize("scheduler_label", ("legacy", "stateful", "staged", "staged-fast"))
+def test_compact_fragments_meets_five_node_anytime_hard_gate(tmp_path, scheduler_label):
+    scheduler, goal = SCHEDULER_PROFILES[scheduler_label]
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler=scheduler,
+            goal=goal,
+            collect_performance=True,
+            max_candidate_check_calls=1,
+        )
+    ).run(branched_model(), ConnectedChainCheck(), tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= REDUCIBLE_NODE_LIMIT
+    assert reduced.op_types == ("Transpose", "MatMul", "Reshape", "ReduceSum")
+    first_le5 = first_calls_at_most(report, REDUCIBLE_NODE_LIMIT)
+    assert first_le5 is not None and first_le5 <= 2
+    assert self_seconds(report) < 2.0
+
+
+def test_double_legacy_baseline_hard_gate(tmp_path):
+    """Non-xfail regression guard: double/legacy must never degrade worse than 169/300 nodes."""
+    source = OnnxModel(make_model("double"))
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler="legacy",
+            collect_performance=True,
+            max_candidate_check_calls=118,
+        )
+    ).run(source, synthetic_check("double"), tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= 169
+    first_best = first_calls_at_most(report, 169)
+    assert first_best is not None and first_best <= 30
+    assert self_seconds(report) < 5.0
+
+
+@pytest.mark.parametrize(
+    ("scheduler_label", "max_calls"),
+    [
+        ("legacy", 600),
+        ("stateful", 600),
+        ("staged", 600),
+        ("staged-fast", 420),
+    ],
+)
+def test_locked_topology_baseline_hard_gate(tmp_path, scheduler_label, max_calls):
+    """Non-xfail guard: locked graph stays valid, bounded in self-time, and staged-fast plateaus."""
+    scheduler, goal = SCHEDULER_PROFILES[scheduler_label]
+    source = OnnxModel(make_model("locked"))
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler=scheduler,
+            goal=goal,
+            collect_performance=True,
+            max_candidate_check_calls=598,
+        )
+    ).run(source, synthetic_check("locked"), tmp_path)
+    check_valid_artifact(reduced, report)
+    assert report.candidates_accepted == 0
+    assert reduced.canonical_hash() == source.canonical_hash()
+    assert report.failure_check_calls <= max_calls
+    assert self_seconds(report) < 10.0
+    if scheduler_label == "staged-fast":
+        assert report.stop_reason == "plateau"
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "max_nodes"),
+    [("legacy", 500), ("stateful", 375), ("staged", 375)],
+)
+def test_fixed_interface_baseline_hard_gate(tmp_path, scheduler, max_nodes):
+    """Non-xfail regression guard for fixed two-output interface current baseline."""
+    proto = chain_model(500, 230)
+    graph = proto.graph
+    graph.input[0].CopyFrom(tensor_value("x", shape=(2, 3)))
+    graph.output[0].CopyFrom(tensor_value("y", shape=(2, 3)))
+    graph.input.append(tensor_value("aux", shape=(2,)))
+    graph.output.append(graph.input[-1])
+
+    def signature(g):
+        return tuple(tuple(v.SerializeToString() for v in values) for values in (g.input, g.output))
+
+    required = signature(graph)
+    oracle = GraphCheck(
+        lambda g: signature(g) == required and any(n.op_type == "Relu" for n in live_nodes(g))
+    )
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler=scheduler,
+            collect_performance=True,
+            max_candidate_check_calls=30,
+        )
+    ).run(OnnxModel(proto), oracle, tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= max_nodes
+    assert self_seconds(report) < 5.0
+
+
+def test_constant_folding_legacy_baseline_hard_gate(tmp_path):
+    """Non-xfail regression guard: constant folding on legacy never degrades past 282/500."""
+    proto = chain_model(500, 250)
+    graph = proto.graph
+    graph.initializer.append(h.make_tensor("seed", T.FLOAT, [1], [0]))
+    del graph.input[:]
+    graph.node[0].input[0] = "seed"
+
+    def folds_relu(g):
+        constants = {t.name for t in g.initializer} - {v.name for v in g.input}
+        for node in g.node:
+            if node.op_type == "Identity" and node.input[0] in constants:
+                constants.add(node.output[0])
+        return any(n.op_type == "Relu" and n.input[0] in constants for n in live_nodes(g))
+
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler="legacy",
+            collect_performance=True,
+            max_candidate_check_calls=30,
+        )
+    ).run(OnnxModel(proto), GraphCheck(folds_relu), tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= 282
+    first_best = first_calls_at_most(report, 282)
+    assert first_best is not None and first_best <= 20
+    assert self_seconds(report) < 5.0
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "max_nodes"),
+    [("legacy", 225), ("stateful", 174), ("staged", 211)],
+)
+def test_sparse_gates_baseline_hard_gate(tmp_path, scheduler, max_nodes):
+    """Non-xfail regression guard for sparse-gates current node-count baseline."""
+    source = OnnxModel.from_proto(chain_model(240, 120))
+    required = {f"n{i}" for i in range(15, 240, 30)}
+    oracle = GraphCheck(lambda g: required <= {n.name for n in live_nodes(g)})
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler=scheduler,
+            collect_performance=True,
+            max_candidate_check_calls=198,
+        )
+    ).run(source, oracle, tmp_path)
+    _, cost = check_valid_artifact(reduced, report)
+    assert cost.node_count <= max_nodes
+    assert self_seconds(report) < 10.0

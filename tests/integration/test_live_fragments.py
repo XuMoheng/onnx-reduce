@@ -228,6 +228,7 @@ def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, schedule
         config=EngineConfig(
             scheduler=scheduler,
             cache_enabled=cache,
+            collect_performance=True,
             # Uncached final coverage executes repeated candidates again.
             max_candidate_check_calls=64 if cache else 128,
         )
@@ -238,7 +239,26 @@ def test_1573_nodes_with_computed_expand_shape_reach_one_node(tmp_path, schedule
     assert report.stop_reason == "fixed_point"
     assert report.artifact_recheck["outcome"] == "interesting"
     assert not report.artifact_recheck["cache_hit"]
+    external = report.performance.stages["external_check"]["exclusive_seconds"]
+    assert report.duration_seconds - external < 5.0
     assert source.node_count == 1573
+
+
+def test_1573_nodes_expand_staged_fast_reaches_one_node_within_sla(tmp_path):
+    source = OnnxModel.from_proto(dynamic_expand_model(prefix=252, tail=1312))
+    reduced, report = ReductionEngine(
+        config=EngineConfig(
+            scheduler="staged",
+            goal="fast",
+            collect_performance=True,
+            max_candidate_check_calls=32,
+        )
+    ).run(source, StaticExpandCheck(), tmp_path)
+    assert reduced.op_types == ("Expand",)
+    assert reduced.cost().node_count == 1
+    assert report.artifact_recheck["outcome"] == "interesting"
+    external = report.performance.stages["external_check"]["exclusive_seconds"]
+    assert report.duration_seconds - external < 5.0
 
 
 @pytest.mark.parametrize("scheduler", ["legacy", "stateful", "staged"])
