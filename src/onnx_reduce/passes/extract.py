@@ -87,6 +87,8 @@ class ExtractNodesPass:
                 return
             half = sizes[0]
             yield from contiguous_partitions(count, half)
+            if count == 3 and len(nodes[2].input) == 1:
+                yield (0, 1)
             # O(log N) prefix/suffix trims isolate cross-midpoint intervals
             # before scanning O(N) fine dyadic chunks.
             for size in sizes[1:]:
@@ -114,6 +116,12 @@ class ExtractNodesPass:
         graph = model.candidate_snapshot().graph
         producers = {name: i for i, node in enumerate(graph.node) for name in node.output if name}
         weights = {tensor.name for tensor in graph.initializer}
+        passthrough_sources = (
+            {v.name for v in graph.input}
+            | weights
+            | {t.values.name for t in graph.sparse_initializer}
+        )
+        required_node_outputs = sum(1 for v in graph.output if v.name not in passthrough_sources)
         infos = {v.name: v for v in (*graph.input, *graph.value_info, *graph.output) if v.name}
         pending = deque()
         regions = 0
@@ -145,18 +153,27 @@ class ExtractNodesPass:
                             (ExtractNodes(group, outputs=outputs, materialize_shapes=True),)
                         )
                     yield Candidate((ExtractNodes(group, outputs=outputs),))
-                if len(graph.node) > 1 and any(
-                    name
-                    and name not in weights
-                    and _small_concrete_spec(infos.get(name)) is not None
-                    for name in node.input
+                if len(graph.node) > 1 and (
+                    (priority and not graph.input and weights)
+                    or any(
+                        name
+                        and name not in weights
+                        and _small_concrete_spec(infos.get(name)) is not None
+                        for name in node.input
+                    )
                 ):
-                    pending.append(ExtractNodes(group, promote_constants=True))
+                    edit = ExtractNodes(group, promote_constants=True)
+                    if priority and not graph.input and weights:
+                        yield Candidate((edit,))
+                    else:
+                        pending.append(edit)
             else:
                 regions += 1
             for outputs in variants:
-                if len(group) > 1 or (len(outputs) if outputs is not None else len(names)) == len(
-                    graph.output
+                if (
+                    len(group) > 1
+                    or (len(outputs) if outputs is not None else len(names))
+                    == required_node_outputs
                 ):
                     edit = ExtractNodes(group, outputs=outputs, preserve_interface=True)
                     if priority:

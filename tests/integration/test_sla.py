@@ -103,16 +103,7 @@ def perf_gap(reason):
 @pytest.mark.parametrize(
     ("case", "scheduler"),
     [
-        *((case, scheduler) for case in ("single", "shape") for scheduler in SCHEDULERS),
-        pytest.param(
-            "double",
-            "legacy",
-            marks=perf_gap(
-                "169 of 300 nodes after 120 checks, interval probes and deletions dominate"
-            ),
-        ),
-        ("double", "stateful"),
-        ("double", "staged"),
+        *((case, scheduler) for case in ("single", "shape", "double") for scheduler in SCHEDULERS),
         ("residual", "legacy"),
         pytest.param(
             "residual",
@@ -160,18 +151,7 @@ def test_scaled_topologies_reach_the_minimum_and_fixed_point(tmp_path, scheduler
         assert report.duration_seconds - external < 10
 
 
-@pytest.mark.parametrize(
-    "scheduler",
-    [
-        pytest.param(
-            scheduler,
-            marks=perf_gap(
-                f"{nodes}/500 nodes after 32 checks, one-output extraction refuses two-output interface arity"
-            ),
-        )
-        for scheduler, nodes in zip(SCHEDULERS, (500, 375, 375), strict=True)
-    ],
-)
+@pytest.mark.parametrize("scheduler", SCHEDULERS)
 def test_fixed_interface_includes_order_types_and_extents(tmp_path, scheduler):
     proto = chain_model(500, 230)
     graph = proto.graph
@@ -198,19 +178,7 @@ def test_fixed_interface_includes_order_types_and_extents(tmp_path, scheduler):
     check_fixed_point(report, 32)
 
 
-@pytest.mark.parametrize(
-    "scheduler",
-    [
-        pytest.param(
-            "legacy",
-            marks=perf_gap(
-                "282 of 500 nodes after 32 calls, 25 fragment probes precede constant promotion"
-            ),
-        ),
-        "stateful",
-        "staged",
-    ],
-)
+@pytest.mark.parametrize("scheduler", SCHEDULERS)
 def test_large_constant_folding_fault_survives_materialized_boundary(tmp_path, scheduler):
     proto = chain_model(500, 250)
     graph = proto.graph
@@ -554,13 +522,14 @@ def test_transformer_like_residual_blocks_leave_four_node_compiler_witness(tmp_p
         ("single", "staged-fast", 1, 4, 14, 5.0),
         ("shape", "legacy", 1, 10, 30, 5.0),
         ("shape", "staged-fast", 1, 10, 30, 5.0),
+        ("double", "legacy", 2, 42, 118, 5.0),
         ("double", "stateful", 2, 24, 118, 5.0),
         ("double", "staged", 2, 24, 118, 5.0),
         ("double", "staged-fast", 2, 24, 118, 5.0),
-        ("residual", "legacy", 3, 4, 30, 5.0),
-        ("residual", "stateful", 3, 4, 30, 5.0),
-        ("residual", "staged", 3, 4, 30, 5.0),
-        ("residual", "staged-fast", 3, 4, 30, 5.0),
+        ("residual", "legacy", 3, 6, 30, 5.0),
+        ("residual", "stateful", 3, 6, 30, 5.0),
+        ("residual", "staged", 3, 6, 30, 5.0),
+        ("residual", "staged-fast", 3, 6, 30, 5.0),
         ("transformer", "legacy", 4, 4, 30, 5.0),
         ("transformer", "stateful", 4, 4, 30, 5.0),
         ("transformer", "staged", 4, 4, 30, 5.0),
@@ -611,7 +580,7 @@ def test_compact_fragments_meets_five_node_anytime_hard_gate(tmp_path, scheduler
 
 
 def test_double_legacy_baseline_hard_gate(tmp_path):
-    """Non-xfail regression guard: double/legacy must never degrade worse than 169/300 nodes."""
+    """Non-xfail regression guard: double/legacy reaches 2/300 nodes within tight calls."""
     source = OnnxModel(make_model("double"))
     reduced, report = ReductionEngine(
         config=EngineConfig(
@@ -621,9 +590,9 @@ def test_double_legacy_baseline_hard_gate(tmp_path):
         )
     ).run(source, synthetic_check("double"), tmp_path)
     _, cost = check_valid_artifact(reduced, report)
-    assert cost.node_count <= 169
-    first_best = first_calls_at_most(report, 169)
-    assert first_best is not None and first_best <= 30
+    assert cost.node_count <= 2
+    first_best = first_calls_at_most(report, 2)
+    assert first_best is not None and first_best <= 42
     assert self_seconds(report) < 5.0
 
 
@@ -659,7 +628,7 @@ def test_locked_topology_baseline_hard_gate(tmp_path, scheduler_label, max_calls
 
 @pytest.mark.parametrize(
     ("scheduler", "max_nodes"),
-    [("legacy", 500), ("stateful", 375), ("staged", 375)],
+    [("legacy", 1), ("stateful", 1), ("staged", 1)],
 )
 def test_fixed_interface_baseline_hard_gate(tmp_path, scheduler, max_nodes):
     """Non-xfail regression guard for fixed two-output interface current baseline."""
@@ -712,15 +681,15 @@ def test_constant_folding_legacy_baseline_hard_gate(tmp_path):
         )
     ).run(OnnxModel(proto), GraphCheck(folds_relu), tmp_path)
     _, cost = check_valid_artifact(reduced, report)
-    assert cost.node_count <= 282
-    first_best = first_calls_at_most(report, 282)
-    assert first_best is not None and first_best <= 20
+    assert cost.node_count <= 1
+    first_best = first_calls_at_most(report, 1)
+    assert first_best is not None and first_best <= 10
     assert self_seconds(report) < 5.0
 
 
 @pytest.mark.parametrize(
     ("scheduler", "max_nodes"),
-    [("legacy", 225), ("stateful", 174), ("staged", 211)],
+    [("legacy", 32), ("stateful", 174), ("staged", 211)],
 )
 def test_sparse_gates_baseline_hard_gate(tmp_path, scheduler, max_nodes):
     """Non-xfail regression guard for sparse-gates current node-count baseline."""

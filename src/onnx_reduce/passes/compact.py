@@ -21,48 +21,95 @@ def _tensor_type(info):
     return tensor.elem_type, tuple(dim.dim_value for dim in tensor.shape.dim)
 
 
-def _residual_shortcut(graph, producers, functions, max_visits):
-    """Keep the upstream shortcut of a residual Add exposed as the graph output."""
+def _residual_shortcuts(graph, producers, functions, max_visits):
+    """Yield O(log k) shortcut extractions along a trailing stack of residual Adds."""
     if len(graph.output) != 1 or graph.output[0].name not in producers:
-        return None
+        return
     nodes = graph.node
-    root = nodes[producers[graph.output[0].name]]
-    if (
-        root.domain not in {"", "ai.onnx"}
-        or root.op_type != "Add"
-        or (root.domain, root.op_type) in functions
-        or len(root.input) != 2
-        or root.input[0] == root.input[1]
-        or any(name not in producers for name in root.input)
-    ):
-        return None
-
-    dependencies = []
-    for name in root.input:
-        pending, inputs, retained = [name], set(), set()
+    remaining = max_visits
+    chain_steps = []
+    current = graph.output[0].name
+    seen_values = set()
+    while current in producers and current not in seen_values and len(chain_steps) < 128:
+        seen_values.add(current)
+        root = nodes[producers[current]]
+        if (
+            root.domain not in {"", "ai.onnx"}
+            or root.op_type != "Add"
+            or (root.domain, root.op_type) in functions
+            or len(root.input) != 2
+            or root.input[0] == root.input[1]
+            or any(name not in producers for name in root.input)
+        ):
+            break
+        left_name, right_name = root.input[0], root.input[1]
+        left_idx, right_idx = producers[left_name], producers[right_name]
+        # In topological order, a shortcut ancestor has the smaller node index.
+        if left_idx < right_idx:
+            early_name, early_idx, late_name = left_name, left_idx, right_name
+        else:
+            early_name, early_idx, late_name = right_name, right_idx, left_name
+        pending = [late_name]
+        visited = set()
+        found = False
         while pending:
-            if max_visits == 0:
-                return None
-            max_visits -= 1
+            if remaining == 0:
+                return
+            remaining -= 1
             value = pending.pop()
-            inputs.add(value)
-            index = producers.get(value)
-            if index is not None and index not in retained:
-                retained.add(index)
-                pending.extend(nodes[index].input)
-        dependencies.append((inputs, retained))
-    for index, name in enumerate(root.input):
-        if name in dependencies[1 - index][0]:
-            return Candidate(
+            if value == early_name:
+                found = True
+                break
+            idx = producers.get(value)
+            if idx is None or idx < early_idx or idx in visited:
+                continue
+            visited.add(idx)
+            pending.extend(nodes[idx].input)
+        if not found:
+            break
+        chain_steps.append(early_name)
+        current = early_name
+
+    if not chain_steps:
+        return
+    # Emit O(log k) depths (half-stack down to single outermost residual block)
+    # so deep residual stacks contract logarithmically while k=1 stays unchanged.
+    depths = []
+    step = len(chain_steps) // 2
+    while step >= 2 and len(depths) < 4:
+        depths.append(step)
+        step //= 2
+    depths.append(1)
+
+    for depth in depths:
+        target = chain_steps[depth - 1]
+        pending, retained = [target], set()
+        budget = max_visits
+        while pending:
+            if budget == 0:
+                retained = set()
+                break
+            budget -= 1
+            value = pending.pop()
+            idx = producers.get(value)
+            if idx is not None and idx not in retained:
+                retained.add(idx)
+                pending.extend(nodes[idx].input)
+        if retained and len(retained) < len(nodes):
+            yield Candidate(
                 (
                     ExtractNodes(
-                        tuple(sorted(dependencies[index][1])),
-                        outputs=(name,),
+                        tuple(sorted(retained)),
+                        outputs=(target,),
                         preserve_interface=True,
                     ),
                 )
             )
-    return None
+
+
+_STRUCTURAL_COMPUTE_OPS = frozenset(
+    {"Conv", "ConvTranspose", "Gemm", "MatMul", "ReduceSum", "Reshape", "Transpose"}
+)
 
 
 class CompactFragmentsPass:
@@ -100,9 +147,7 @@ class CompactFragmentsPass:
             return
         functions = {(function.domain, function.name) for function in proto.functions}
         producers = {name: i for i, node in enumerate(nodes) for name in node.output if name}
-        shortcut = _residual_shortcut(graph, producers, functions, self.max_visits)
-        if shortcut is not None:
-            yield shortcut
+        yield from _residual_shortcuts(graph, producers, functions, self.max_visits)
         types = {
             info.name: kind
             for info in chain(graph.input, graph.value_info, graph.output)
@@ -169,7 +214,7 @@ class CompactFragmentsPass:
                 and types.get(name) == kind
                 and not (node.output[0] in outputs and name in outputs)
             ]
-            if compatible:
+            if compatible and node.op_type not in _STRUCTURAL_COMPUTE_OPS:
                 bypasses[index] = min(compatible, key=lambda i: (node.input[i] in constants, i))
                 continue
             ranks = [len(types[name][1]) for name in node.input if name in types]
@@ -192,10 +237,20 @@ class CompactFragmentsPass:
                     bypasses.pop(i, None)
                 boundaries = list(reversed(rare))
 
-        # Diverse anchors, without letting a long suffix hide an interior chain.
-        anchors = chain(
-            (reductions[i] for i in spread_indices(len(reductions))),
-            (boundaries[i] for i in spread_indices(len(boundaries))),
+        # Diverse anchors, prioritizing rare boundary ops so a rare interior sink
+        # (e.g. keepdims=1 ReduceSum) is tried before repeated block boundaries.
+        boundary_counts = Counter((nodes[i].domain, nodes[i].op_type) for i in boundaries)
+        rare_boundaries = [
+            i
+            for i in reversed(boundaries)
+            if boundary_counts[(nodes[i].domain, nodes[i].op_type)] == 1
+        ][:2]
+        anchors = dict.fromkeys(
+            chain(
+                (reductions[i] for i in spread_indices(len(reductions))),
+                rare_boundaries,
+                (boundaries[i] for i in spread_indices(len(boundaries))),
+            )
         )
         remaining = self.max_visits
         for anchor in islice(anchors, self.limit):

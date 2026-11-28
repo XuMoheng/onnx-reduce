@@ -54,6 +54,7 @@ def validate(model: OnnxModel, mode: str = "strict", *, use_cache: bool = True) 
     if len(set(output_names)) != len(output_names):
         return ValidationResult(False, "graph output names are not unique", mode, domains)
     defined = {v.name for v in graph.input} | {v.name for v in graph.initializer}
+    defined.update(s.values.name for s in graph.sparse_initializer if s.values.name)
     defined.update(name for n in graph.node for name in n.output)
     for name in output_names:
         if name not in defined:
@@ -79,7 +80,7 @@ def validate(model: OnnxModel, mode: str = "strict", *, use_cache: bool = True) 
     count("checker_calls")
     try:
         onnx.checker.check_model(
-            model._payload,
+            model._snapshot,
             full_check=True,
             check_custom_domain=effective_mode == "strict",
         )

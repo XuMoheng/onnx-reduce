@@ -230,11 +230,6 @@ def test_large_model_domain_scan_needs_no_serialization_or_hashing():
     assert "hash" not in profile.stages
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="PERF: uncached strict validation serializes the 24 MiB snapshot once via _payload",
-)
 def test_uncached_strict_validation_avoids_serializing_large_weights():
     model = OnnxModel(large_weight_proto())
     with collect_performance(True) as profile:

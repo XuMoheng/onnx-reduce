@@ -1,5 +1,6 @@
 """ONNX candidate rules: read model queries and produce ordered edit descriptions."""
 
+from collections import Counter
 from dataclasses import replace
 from itertools import chain
 
@@ -109,9 +110,10 @@ _UNSAFE_UNTYPED_BYPASS_OPS = frozenset(
 )
 
 
-def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
-    """Select one compatible dataflow bypass input per main-graph node for batching."""
-    graph = proto.graph
+def bypass_sites(proto, *, graph=None) -> tuple[tuple[int, int], ...]:
+    """Select one compatible dataflow bypass input per node for batching."""
+    if graph is None:
+        graph = proto.graph
     nodes = graph.node
     if len(nodes) < 2:
         return ()
@@ -172,13 +174,15 @@ def bypass_sites(proto) -> tuple[tuple[int, int], ...]:
     return tuple(sites)
 
 
-def bypass_batch_candidates(proto, *, sites=None):
+def bypass_batch_candidates(proto, *, sites=None, graph=None, graph_path=()):
     """Coarse-to-fine batched bypasses (size >= 2) paired with graph cleanup."""
+    if graph is None:
+        graph = proto.graph
     if sites is None:
-        sites = bypass_sites(proto)
+        sites = bypass_sites(proto, graph=graph)
     if len(sites) < 2:
         return
-    nodes = proto.graph.node
+    nodes = graph.node
     identities = tuple(
         (i, inp)
         for i, inp in sites
@@ -187,12 +191,46 @@ def bypass_batch_candidates(proto, *, sites=None):
     seen = set()
     if len(identities) >= 2:
         seen.add(identities)
-        yield Candidate((*(BypassNode(i, inp) for i, inp in reversed(identities)), CleanupGraph()))
+        yield Candidate(
+            (*(BypassNode(i, inp, graph_path) for i, inp in reversed(identities)), CleanupGraph())
+        )
+    if len(sites) >= 4:
+        counts = Counter((nodes[i].domain, nodes[i].op_type) for i, _ in sites)
+        rare_ops = {op for op, n in counts.items() if n <= 2}
+        rare_count = sum(counts[op] for op in rare_ops)
+        if 0 < rare_count <= 4 and rare_count < len(sites):
+            non_rare = tuple(
+                (i, inp) for i, inp in sites if (nodes[i].domain, nodes[i].op_type) not in rare_ops
+            )
+            if len(non_rare) >= 2 and non_rare not in seen:
+                seen.add(non_rare)
+                yield Candidate(
+                    (
+                        *(BypassNode(i, inp, graph_path) for i, inp in reversed(non_rare)),
+                        CleanupGraph(),
+                    )
+                )
+            outputs = {v.name for v in graph.output}
+            internal_non_rare = tuple(
+                (i, inp)
+                for i, inp in non_rare
+                if not any(out in outputs for out in nodes[i].output)
+            )
+            if len(internal_non_rare) >= 2 and internal_non_rare not in seen:
+                seen.add(internal_non_rare)
+                yield Candidate(
+                    (
+                        *(BypassNode(i, inp, graph_path) for i, inp in reversed(internal_non_rare)),
+                        CleanupGraph(),
+                    )
+                )
     for chunk in deletion_groups(sites):
         if len(chunk) < 2 or chunk in seen:
             continue
         seen.add(chunk)
-        yield Candidate((*(BypassNode(i, inp) for i, inp in reversed(chunk)), CleanupGraph()))
+        yield Candidate(
+            (*(BypassNode(i, inp, graph_path) for i, inp in reversed(chunk)), CleanupGraph())
+        )
 
 
 def attribute_batch_candidates(proto, *, edits=None):
@@ -215,19 +253,28 @@ def node_candidates(proto, kind):
     )
 
 
-def subgraph_candidates(proto):
+def subgraph_candidates(proto, *, stage=None):
     versions = opset_versions(proto)
     functions = function_keys(proto)
     for path, graph in walk_graphs(proto):
         if not path:
             continue
-        for kind in ("bypass", "attributes"):
-            for candidate in _node_candidates_for_graph(
-                proto, graph, kind, versions=versions, functions=functions
+        sites = bypass_sites(proto, graph=graph)
+        if len(sites) >= 2:
+            for candidate in bypass_batch_candidates(
+                proto, sites=sites, graph=graph, graph_path=path
             ):
-                yield Candidate(tuple(replace(e, graph_path=path) for e in candidate.edits))
+                if stage is None or (len(candidate.edits) - 1 > 1) == (stage == "coarse"):
+                    yield candidate
+        if stage in {None, "fine"}:
+            for kind in ("bypass", "attributes"):
+                for candidate in _node_candidates_for_graph(
+                    proto, graph, kind, versions=versions, functions=functions
+                ):
+                    yield Candidate(tuple(replace(e, graph_path=path) for e in candidate.edits))
         for indices in deletion_groups(tuple(range(len(graph.node)))):
-            yield Candidate((DeleteSubgraphNodes(path, indices),))
+            if stage is None or (len(indices) > 1) == (stage == "coarse"):
+                yield Candidate((DeleteSubgraphNodes(path, indices),))
 
 
 def tensor_candidates(proto):

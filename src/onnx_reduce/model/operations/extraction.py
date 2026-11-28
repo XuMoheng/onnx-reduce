@@ -138,8 +138,19 @@ def _rename_scope(graph, mapping, *, root=False):
 
 
 def _preserve_interface(graph, original):
+    original_inputs = {value.name for value in original.input}
+    passthrough_sources = (
+        original_inputs
+        | {t.name for t in original.initializer}
+        | {t.values.name for t in original.sparse_initializer}
+    )
+    passthrough_outputs = {v.name for v in original.output if v.name in passthrough_sources}
+    produced_original_outputs = [v for v in original.output if v.name not in passthrough_outputs]
+    produced_current_outputs = [v for v in graph.output if v.name not in passthrough_outputs]
+    if not produced_original_outputs and produced_current_outputs:
+        raise EditApplicationError("interface output would redefine an original graph input")
     inputs = _interface_mapping(graph.input, original.input, allow_unused=True)
-    outputs = _interface_mapping(graph.output, original.output)
+    outputs = _interface_mapping(produced_current_outputs, produced_original_outputs)
     mapping = dict(inputs)
     for old, new in outputs.items():
         if old in mapping and mapping[old] != new:
@@ -149,8 +160,12 @@ def _preserve_interface(graph, original):
         raise EditApplicationError("interface aliases merge different values")
     mapping = {old: new for old, new in mapping.items() if old != new}
     _rename_scope(graph, mapping, root=True)
-    original_inputs = {value.name for value in original.input}
-    if any(name in original_inputs for node in graph.node for name in node.output if name):
+    if any(
+        name in original_inputs or name in passthrough_outputs
+        for node in graph.node
+        for name in node.output
+        if name
+    ):
         raise EditApplicationError("interface output would redefine an original graph input")
     # Keep the exact original ordering, types and annotations, including unused
     # inputs that a fixed-interface test may still supply.
@@ -158,16 +173,17 @@ def _preserve_interface(graph, original):
     graph.input.extend(original.input)
     del graph.output[:]
     graph.output.extend(original.output)
+    needed_defaults = {value.name for value in graph.input} | passthrough_outputs
     defaults = {t.name: t for t in original.initializer}
     retained = {t.name for t in graph.initializer}
-    for value in graph.input:
-        if value.name in defaults and value.name not in retained:
-            graph.initializer.append(defaults[value.name])
+    for name in needed_defaults:
+        if name in defaults and name not in retained:
+            graph.initializer.append(defaults[name])
     sparse_defaults = {t.values.name: t for t in original.sparse_initializer}
     sparse_retained = {t.values.name for t in graph.sparse_initializer}
-    for value in graph.input:
-        if value.name in sparse_defaults and value.name not in sparse_retained:
-            graph.sparse_initializer.append(sparse_defaults[value.name])
+    for name in needed_defaults:
+        if name in sparse_defaults and name not in sparse_retained:
+            graph.sparse_initializer.append(sparse_defaults[name])
 
 
 def extract_nodes(model, edit):

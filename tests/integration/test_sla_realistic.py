@@ -114,13 +114,13 @@ def test_time_budget_exhaustion_still_delivers_five_node_witness(tmp_path, case,
 def test_parallel_four_workers_wins_tight_time_budget_on_multi_step_double(tmp_path):
     """On a multi-iteration topology under slow checks, 4 workers hit <=5 nodes where 1w stalls."""
     source = OnnxModel(make_model("double"))
-    slow = DelayedCheck(synthetic_check("double"), delay_seconds=0.05)
+    slow = DelayedCheck(synthetic_check("double"), delay_seconds=0.06)
     reduced_1w, report_1w = ReductionEngine(
         config=EngineConfig(
             scheduler="staged",
             goal="fast",
             check_workers=1,
-            time_budget_seconds=0.9,
+            time_budget_seconds=0.35,
             collect_performance=True,
         )
     ).run(source, slow, tmp_path / "w1")
@@ -129,7 +129,7 @@ def test_parallel_four_workers_wins_tight_time_budget_on_multi_step_double(tmp_p
             scheduler="staged",
             goal="fast",
             check_workers=4,
-            time_budget_seconds=1.4,
+            time_budget_seconds=0.9,
             collect_performance=True,
         )
     ).run(source, slow, tmp_path / "w4")
@@ -229,18 +229,30 @@ def test_staged_four_workers_reaches_five_node_sla_on_scaled_models(tmp_path, go
 @pytest.mark.parametrize(
     ("case", "scheduler_label", "max_nodes", "max_first_le5", "max_self_s"),
     [
-        ("realistic-dag", "legacy", 4, 60, 5.0),
-        ("realistic-dag", "staged-fast", 5, 55, 5.0),
-        ("realistic-dag", "staged", 5, 55, 5.0),
-        ("realistic-dag-large", "staged-fast", 5, 55, 5.0),
-        ("realistic-dag-large", "staged", 5, 55, 5.0),
+        ("realistic-dag", "legacy", 4, 12, 5.0),
+        ("realistic-dag", "staged-fast", 4, 12, 5.0),
+        ("realistic-dag", "staged", 4, 12, 5.0),
+        ("realistic-dag-large", "legacy", 4, 15, 5.0),
+        ("realistic-dag-large", "staged-fast", 4, 15, 5.0),
+        ("realistic-dag-large", "staged", 4, 15, 5.0),
         ("active-weights", "legacy", 2, 24, 5.0),
         ("active-weights", "staged-fast", 2, 36, 5.0),
         ("active-weights", "staged", 2, 36, 5.0),
-        ("dynamic-unannotated", "staged-fast", 2, 48, 5.0),
-        ("dynamic-unannotated", "staged", 2, 48, 5.0),
-        ("noisy-multi-output", "staged-fast", 2, 56, 5.0),
-        ("noisy-multi-output", "staged", 2, 56, 5.0),
+        ("dynamic-unannotated", "legacy", 2, 58, 5.0),
+        ("dynamic-unannotated", "staged-fast", 2, 28, 5.0),
+        ("dynamic-unannotated", "staged", 2, 28, 5.0),
+        ("large-control-flow", "legacy", 3, 12, 5.0),
+        ("large-control-flow", "staged-fast", 3, 8, 5.0),
+        ("large-control-flow", "staged", 3, 8, 5.0),
+        ("large-loop", "legacy", 2, 24, 5.0),
+        ("large-loop", "staged-fast", 2, 10, 5.0),
+        ("large-loop", "staged", 2, 10, 5.0),
+        ("large-scan", "legacy", 2, 12, 5.0),
+        ("large-scan", "staged-fast", 2, 8, 5.0),
+        ("large-scan", "staged", 2, 8, 5.0),
+        ("noisy-multi-output", "legacy", 3, 55, 5.0),
+        ("noisy-multi-output", "staged-fast", 2, 24, 5.0),
+        ("noisy-multi-output", "staged", 2, 24, 5.0),
     ],
 )
 def test_realistic_topologies_meet_five_node_anytime_hard_gate(
@@ -282,49 +294,6 @@ def test_realistic_topologies_meet_five_node_anytime_hard_gate(
 
 
 @pytest.mark.parametrize(
-    ("case", "scheduler_label", "max_nodes", "max_self_s"),
-    [
-        ("realistic-dag-large", "legacy", 205, 5.0),
-        ("dynamic-unannotated", "legacy", 23, 5.0),
-        ("large-control-flow", "legacy", 148, 5.0),
-        ("large-control-flow", "staged-fast", 148, 5.0),
-        ("large-control-flow", "staged", 148, 5.0),
-        ("large-loop", "legacy", 168, 5.0),
-        ("large-loop", "staged-fast", 169, 5.0),
-        ("large-loop", "staged", 169, 5.0),
-        ("large-scan", "legacy", 147, 5.0),
-        ("large-scan", "staged-fast", 147, 5.0),
-        ("large-scan", "staged", 147, 5.0),
-        ("noisy-multi-output", "legacy", 22, 5.0),
-    ],
-)
-def test_realistic_unresolved_topologies_baseline_hard_gate(
-    tmp_path, case, scheduler_label, max_nodes, max_self_s
-):
-    """Non-xfail regression guard: unresolved realistic cases never degrade past current baseline."""
-    scheduler, goal = SCHEDULER_PROFILES[scheduler_label]
-    source = OnnxModel(make_model(case))
-    assert source.validate("strict").valid
-    extra = CASE_EXTRA_CONFIG.get(case, {})
-    reduced, report = ReductionEngine(
-        config=EngineConfig(
-            scheduler=scheduler,
-            goal=goal,
-            collect_performance=True,
-            cleanup_rejected_candidates=True,
-            max_candidate_check_calls=60,
-            **extra,
-        )
-    ).run(source, synthetic_check(case), tmp_path)
-    _, cost = check_valid_artifact(reduced, report)
-    assert report.original.node_count >= 200
-    assert cost.node_count <= max_nodes
-    assert self_seconds(report) < max_self_s
-    if case == "noisy-multi-output":
-        assert report.inconclusive > 0
-
-
-@pytest.mark.parametrize(
     ("case", "scheduler_label", "require_fixed_point"),
     [
         pytest.param(
@@ -332,7 +301,7 @@ def test_realistic_unresolved_topologies_baseline_hard_gate(
             "legacy",
             True,
             marks=perf_gap(
-                "221->4 nodes reached at call 56, fixed-point coverage unfinished at 62 checks"
+                "221->4 nodes reached at call 7, fixed-point coverage unfinished at 62 checks"
             ),
         ),
         pytest.param(
@@ -340,93 +309,7 @@ def test_realistic_unresolved_topologies_baseline_hard_gate(
             "staged",
             True,
             marks=perf_gap(
-                "221->5 nodes reached at call 49, 4-node minimum and fixed-point unfinished at 62"
-            ),
-        ),
-        pytest.param(
-            "realistic-dag-large",
-            "legacy",
-            False,
-            marks=perf_gap("205/815 nodes after 62 checks on legacy for 815-node multi-branch DAG"),
-        ),
-        pytest.param(
-            "dynamic-unannotated",
-            "legacy",
-            False,
-            marks=perf_gap("23/242 nodes after 62 checks on legacy without value_info annotations"),
-        ),
-        pytest.param(
-            "large-control-flow",
-            "legacy",
-            False,
-            marks=perf_gap("148/231 recursive nodes after 62 checks, subgraph reduction is linear"),
-        ),
-        pytest.param(
-            "large-control-flow",
-            "staged-fast",
-            False,
-            marks=perf_gap("148/231 recursive nodes after 62 checks, subgraph reduction is linear"),
-        ),
-        pytest.param(
-            "large-control-flow",
-            "staged",
-            False,
-            marks=perf_gap("148/231 recursive nodes after 62 checks, subgraph reduction is linear"),
-        ),
-        pytest.param(
-            "large-loop",
-            "legacy",
-            False,
-            marks=perf_gap(
-                "168/232 recursive nodes after 62 checks, Loop body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "large-loop",
-            "staged-fast",
-            False,
-            marks=perf_gap(
-                "169/232 recursive nodes after 62 checks, Loop body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "large-loop",
-            "staged",
-            False,
-            marks=perf_gap(
-                "169/232 recursive nodes after 62 checks, Loop body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "large-scan",
-            "legacy",
-            False,
-            marks=perf_gap(
-                "147/232 recursive nodes after 62 checks, Scan body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "large-scan",
-            "staged-fast",
-            False,
-            marks=perf_gap(
-                "147/232 recursive nodes after 62 checks, Scan body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "large-scan",
-            "staged",
-            False,
-            marks=perf_gap(
-                "147/232 recursive nodes after 62 checks, Scan body reduction is linear"
-            ),
-        ),
-        pytest.param(
-            "noisy-multi-output",
-            "legacy",
-            False,
-            marks=perf_gap(
-                "22/222 nodes after 62 checks on legacy under 125 inconclusive multi-output noise"
+                "221->4 nodes reached at call 7, fixed-point coverage unfinished at 62 checks"
             ),
         ),
     ],
@@ -469,7 +352,7 @@ def test_sla_bench_ci_gate_passes_and_emits_anytime_and_complete_metrics(tmp_pat
     code = sla_bench_main(["--ci-gate", "--json-out", str(out_json)])
     assert code == 0
     rows = json.loads(out_json.read_text(encoding="utf-8"))
-    assert len(rows) == 19
+    assert len(rows) == 29
     for row in rows:
         assert row["final"]["node_count"] <= REDUCIBLE_NODE_LIMIT
         assert row["first_le5_calls"] is not None

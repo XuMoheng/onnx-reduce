@@ -95,11 +95,6 @@ def test_extract_retains_used_sparse_initializer():
     assert list(reduced.candidate_snapshot().graph.sparse_initializer) == [sparse]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: ONNX checker accepts sparse output w, reducer's producer scan omits sparse initializers",
-)
 def test_sparse_initializer_can_be_the_graph_output():
     proto = model([], [], [h.make_sparse_tensor_value_info("w", T.FLOAT, [4])])
     proto.graph.sparse_initializer.append(

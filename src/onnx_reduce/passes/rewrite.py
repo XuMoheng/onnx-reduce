@@ -6,6 +6,7 @@ from onnx_reduce.passes.candidates import (
     bypass_sites,
     node_candidates,
     rewrite_candidates,
+    subgraph_candidates,
 )
 from onnx_reduce.passes.groups import is_coarse
 
@@ -67,3 +68,11 @@ class ReduceSubgraphsPass:
 
     def generate(self, model):
         yield from rewrite_candidates(model, "subgraphs")
+
+    def generate_stage(self, model, stage):
+        if stage == "cleanup":
+            return
+        if hasattr(model, "candidate_snapshot"):
+            yield from subgraph_candidates(model.candidate_snapshot(), stage=stage)
+        elif stage == "fine":
+            yield from rewrite_candidates(model, "subgraphs")

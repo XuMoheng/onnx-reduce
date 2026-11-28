@@ -78,6 +78,7 @@ SCHEDULER_PROFILES = {
 CI_GATE_MATRIX = (
     ("single", "legacy"),
     ("single", "staged-fast"),
+    ("double", "legacy"),
     ("double", "staged-fast"),
     ("double", "staged"),
     ("residual", "legacy"),
@@ -90,10 +91,19 @@ CI_GATE_MATRIX = (
     ("transformer", "staged-fast"),
     ("realistic-dag", "legacy"),
     ("realistic-dag", "staged-fast"),
+    ("realistic-dag-large", "legacy"),
     ("realistic-dag-large", "staged-fast"),
     ("active-weights", "legacy"),
     ("active-weights", "staged-fast"),
+    ("dynamic-unannotated", "legacy"),
     ("dynamic-unannotated", "staged-fast"),
+    ("large-control-flow", "legacy"),
+    ("large-control-flow", "staged-fast"),
+    ("large-loop", "legacy"),
+    ("large-loop", "staged-fast"),
+    ("large-scan", "legacy"),
+    ("large-scan", "staged-fast"),
+    ("noisy-multi-output", "legacy"),
     ("noisy-multi-output", "staged-fast"),
 )
 
