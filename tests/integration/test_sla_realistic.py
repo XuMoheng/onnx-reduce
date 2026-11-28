@@ -90,7 +90,7 @@ def test_time_budget_slow_oracle_reaches_five_nodes_without_fixed_point(
     ("case", "delay_s", "budget_s"),
     [
         ("residual", 0.04, 0.45),
-        ("active-weights", 0.035, 0.45),
+        ("active-weights", 0.1, 1.3),
     ],
 )
 def test_time_budget_exhaustion_still_delivers_five_node_witness(tmp_path, case, delay_s, budget_s):
