@@ -305,7 +305,13 @@ class ExtractNodesPass:
                         for name in group_ext
                     ):
                         frozen_seen.add(frozen_group)
-                        pending.append(ExtractNodes(frozen_group, freeze_boundary=True))
+                        freeze_edit = ExtractNodes(frozen_group, freeze_boundary=True)
+                        # Prioritize the first two coarse freeze cuts immediately instead of
+                        # burying them behind deferred interface aliases.
+                        if len(frozen_seen) <= 2:
+                            yield Candidate((freeze_edit,))
+                        else:
+                            pending.append(freeze_edit)
             variants = [None]
             if len(group) == 1:
                 node = graph.node[group[0]]

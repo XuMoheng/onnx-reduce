@@ -69,17 +69,29 @@ class StagedScheduler:
     def stage(self):
         return self._progress.stage
 
+    def _stage_limit(self, model, stage: str) -> int:
+        base = (
+            self.deep_no_progress_limit
+            if stage == "deep" and self.no_progress_limit
+            else self.no_progress_limit
+        )
+        if base <= 1:
+            return base
+        # Scale plateau thresholds on compact graphs (< 40 nodes) while respecting
+        # explicit per-instance overrides and preserving full Finalizer coverage.
+        if stage == "deep" and base == StagedScheduler.deep_no_progress_limit:
+            return min(base, max(16, model.node_count * 4))
+        if stage != "deep" and base == StagedScheduler.no_progress_limit:
+            return min(base, max(12, model.node_count * 2))
+        return base
+
     @property
     def allows_check_lookahead(self):
         if self._finalizer is not None:
             return True
         if self._cleanup_pending:
             return False
-        limit = (
-            self.deep_no_progress_limit
-            if self.stage == "deep" and self.no_progress_limit
-            else self.no_progress_limit
-        )
+        limit = self._stage_limit(self._current_model, self.stage)
         return self._progress.without_accept + 1 < limit
 
     def _one_pass(self, model, stage, index):
@@ -152,11 +164,7 @@ class StagedScheduler:
                 yield self._state.attempt(candidate, index, source=stage, stage=stage)
 
     def _pass_candidates(self, model, stage):
-        limit = (
-            self.deep_no_progress_limit
-            if stage == "deep" and self.no_progress_limit
-            else self.no_progress_limit
-        )
+        limit = self._stage_limit(model, stage)
         yield from self._rotation.candidates(
             model,
             stage,
@@ -207,7 +215,9 @@ class StagedScheduler:
                         return attempt
                 self._cleanup_pending = False
                 self._cleanup_iterator = None
-            if self.stage == "regions" and self._progress.without_accept >= self.no_progress_limit:
+            if self.stage == "regions" and self._progress.without_accept >= self._stage_limit(
+                model, "regions"
+            ):
                 attempt = None
                 reason = "plateau"
             else:
@@ -276,7 +286,10 @@ class StagedScheduler:
         self._bypass_hint = bypass_cursor_hint(self._current_model, accepted_model, attempt)
         major_cut = (
             not is_finalization
-            and hasattr(attempt.reduction_pass, "generate_from_cursor")
+            and (
+                hasattr(attempt.reduction_pass, "generate_from_cursor")
+                or any(getattr(edit, "freeze_boundary", False) for edit in attempt.candidate.edits)
+            )
             and feedback.candidate_cost is not None
             and feedback.base_cost.node_count - feedback.candidate_cost.node_count >= 2
         )

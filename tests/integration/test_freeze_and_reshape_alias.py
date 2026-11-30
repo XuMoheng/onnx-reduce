@@ -297,16 +297,17 @@ def test_p1_p2_p3_p5_end_to_end_reduces_layout_chain_to_five_nodes(tmp_path):
                 return FailureCheckResult.NOT_INTERESTING
             return FailureCheckResult.INTERESTING
 
-    # Tight budget jumps 24 -> 6 quickly via P1 boundary freeze.
+    # Tight budget reaches the 5-node witness directly via prioritized P1 freeze + coarse P2 alias Reshape.
     fast_reduced, fast_report = ReductionEngine(
         config=EngineConfig(
             scheduler="staged",
             goal="fast",
-            max_candidate_check_calls=15,
+            max_candidate_check_calls=25,
         )
     ).run(model, LayoutNumericalCheck(), tmp_path / "fast")
-    assert fast_reduced.node_count == 6
+    assert fast_reduced.node_count == 5
     assert fast_report.pass_stats["probe_fragments"].accepted >= 1
+    assert fast_report.pass_stats["bypass_nodes"].accepted >= 1
 
     # Complete mode finishes 6 -> 5 via P2 alias Reshape folding and proves pass_fixed_point.
     reduced, report = ReductionEngine(
@@ -342,3 +343,81 @@ def test_single_input_linear_chain_emits_zero_freeze_or_alias_candidates():
     assert not any(c.edits[0].freeze_boundary for c in extract_cands)
     bypass_cands = list(rewrite_candidates(model, "bypass"))
     assert not any(getattr(c.edits[0], "redeclare_shape", False) for c in bypass_cands)
+
+
+def test_bypass_skips_non_data_shape_and_axes_parameter_inputs():
+    proto = h.make_model(
+        h.make_graph(
+            [
+                h.make_node("Reshape", ["x", "shape_t"], ["r"]),
+                h.make_node("ReduceSum", ["r", "axes_t"], ["y"], keepdims=1),
+            ],
+            "param_inputs",
+            [tensor_value("x", T.FLOAT, [2, 3])],
+            [tensor_value("y", T.FLOAT, [6, 1])],
+            [
+                h.make_tensor("shape_t", T.INT64, [2], [6, 1]),
+                h.make_tensor("axes_t", T.INT64, [1], [1]),
+            ],
+        ),
+        opset_imports=[h.make_opsetid("", 18)],
+    )
+    model = OnnxModel.from_proto(proto)
+    bypass_edits = [c.edits[0] for c in rewrite_candidates(model, "bypass")]
+    assert all(e.input_index == 0 for e in bypass_edits)
+
+
+def test_freeze_boundary_respects_reference_inputs_env_var(tmp_path, monkeypatch):
+    proto = _attention_layout_model()
+    ref_path = tmp_path / "ref_inputs.npz"
+    ref_arrays = {
+        v.name: np.full([d.dim_value for d in v.type.tensor_type.shape.dim], 0.25, dtype=np.float32)
+        for v in proto.graph.input
+    }
+    np.savez(ref_path, **ref_arrays)
+    monkeypatch.setenv("ONNX_REDUCE_FREEZE_INPUTS", str(ref_path))
+
+    model = OnnxModel.from_proto(proto)
+    frag = model.apply_candidate(
+        Candidate((ExtractNodes((18, 19, 20, 21, 22, 23), freeze_boundary=True),))
+    )
+    expected_sg = ReferenceEvaluator(proto).run(["sg"], ref_arrays)[0]
+    frozen_sg = numpy_helper.to_array(
+        next(t for t in frag.to_proto().graph.initializer if t.name == "sg")
+    )
+    np.testing.assert_allclose(frozen_sg, expected_sg, rtol=1e-5, atol=1e-6)
+
+
+def test_rotation_throttles_high_inconclusive_pass_and_small_graph_scales_limits():
+    from onnx_reduce.search.staged import StagedScheduler
+    from onnx_reduce.search.types import CandidateFeedback
+
+    class InconclusivePass:
+        name = "noisy"
+
+        def generate(self, model):
+            for _ in range(32):
+                yield Candidate(())
+
+    class ProductivePass:
+        name = "good"
+
+        def generate(self, model):
+            for _ in range(32):
+                yield Candidate(())
+
+    small = OnnxModel.from_proto(chain_model(6, 3))
+    scheduler = StagedScheduler([InconclusivePass(), ProductivePass()], small)
+    assert scheduler._stage_limit(small, "fine") == 12
+    assert scheduler._stage_limit(small, "deep") == 24
+    # Explicit override is still honored verbatim.
+    scheduler.no_progress_limit = 5
+    assert scheduler._stage_limit(small, "fine") == 5
+    scheduler.no_progress_limit = StagedScheduler.no_progress_limit
+
+    for _ in range(8):
+        attempt = scheduler.next_attempt(small)
+        assert attempt.reduction_pass.name == "noisy"
+        scheduler.observe(attempt, CandidateFeedback("inconclusive", small.cost()))
+    # After 8 inconclusive checks with 0 accepts, noisy pass is throttled from 8 -> 2.
+    assert scheduler._rotation.quantum(0, scheduler.pass_quantum) == 2

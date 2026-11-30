@@ -9,15 +9,27 @@ class PassRotation:
         self.turn_used = 0
         self.turn_budget = None
         self.pass_history = {}
+        self.pass_inconclusive = {}
         self.pass_failures = {}
         self.pass_total_rejections = {}
         self.pass_states = {}
 
     def quantum(self, index, quantum):
         history = self.pass_history.get(index, ())
-        # Deterministic success feedback, never wall-clock timings. Every pass
-        # retains an eight-attempt turn; productive passes get at most sixteen.
-        return quantum * (2 if len(history) >= 8 and sum(history) * 4 >= len(history) else 1)
+        # Deterministic success/inconclusive feedback, never wall-clock timings.
+        # Productive passes get up to 2x; high-inconclusive zero-accept passes throttle down.
+        if len(history) >= 8 and sum(history) * 4 >= len(history):
+            return quantum * 2
+        inconclusive = self.pass_inconclusive.get(index, ())
+        if (
+            len(inconclusive) >= 4
+            and not any(history)
+            and sum(inconclusive) * 2 >= len(inconclusive)
+        ):
+            return max(1, quantum // 4)
+        if len(history) >= 12 and not any(history):
+            return max(2, quantum // 2)
+        return quantum
 
     def _is_plateau(self, key, limit) -> bool:
         if limit == 0:
@@ -43,6 +55,9 @@ class PassRotation:
         if is_effective:
             self.pass_history.setdefault(attempt.pass_index, deque(maxlen=16)).append(
                 feedback.status == "accepted"
+            )
+            self.pass_inconclusive.setdefault(attempt.pass_index, deque(maxlen=16)).append(
+                feedback.status == "inconclusive"
             )
         self.turn_pass = attempt.pass_index
         self.turn_used += 1

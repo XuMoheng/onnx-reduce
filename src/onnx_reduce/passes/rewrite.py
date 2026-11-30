@@ -6,6 +6,7 @@ from onnx_reduce.passes.candidates import (
     bypass_batch_candidates,
     bypass_sites,
     node_candidates,
+    reshape_alias_candidates,
     rewrite_candidates,
     subgraph_candidates,
 )
@@ -78,6 +79,8 @@ class BypassNodesPass:
             return
         if hasattr(model, "candidate_snapshot"):
             proto = model.candidate_snapshot()
+            if stage == "coarse" and model.node_count <= 16:
+                yield from reshape_alias_candidates(proto)
             sites = bypass_sites(proto)
             if len(sites) >= 2:
                 for candidate in bypass_batch_candidates(proto, sites=sites):

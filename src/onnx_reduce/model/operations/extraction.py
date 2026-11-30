@@ -1,6 +1,7 @@
 """Extract a live fragment without cloning discarded nodes and tensor payloads."""
 
 import math
+import os
 
 import numpy as np
 import onnx
@@ -88,7 +89,25 @@ def _has_constant_only_retained_op(source_graph, retained_nodes, live_source_inp
     return False
 
 
-def _deterministic_input_array(np_dtype, dims, seed):
+_FREEZE_INPUTS_ENV = "ONNX_REDUCE_FREEZE_INPUTS"
+
+
+def _load_reference_inputs():
+    path = os.environ.get(_FREEZE_INPUTS_ENV)
+    if not path:
+        return {}
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            return {key: np.array(archive[key], copy=True) for key in archive.files}
+    except Exception:
+        return {}
+
+
+def _deterministic_input_array(np_dtype, dims, seed, *, name=None, reference_inputs=None):
+    if reference_inputs and name in reference_inputs:
+        ref = reference_inputs[name]
+        if isinstance(ref, np.ndarray) and ref.size == math.prod(dims):
+            return np.ascontiguousarray(ref.reshape(dims).astype(np_dtype, copy=False))
     rng = np.random.default_rng(seed)
     if np.issubdtype(np_dtype, np.floating):
         return (rng.standard_normal(dims) * 0.5).astype(np_dtype)
@@ -178,6 +197,7 @@ def _freeze_boundary_tensors(model, freeze_names, infos, inferred):
                 prefix_inputs.append(name)
 
         source_input_order = {v.name: idx for idx, v in enumerate(source.graph.input) if v.name}
+        reference_inputs = _load_reference_inputs()
         feeds = {}
         for name in prefix_inputs:
             info = view.infos.get(name)
@@ -191,7 +211,9 @@ def _freeze_boundary_tensors(model, freeze_names, infos, inferred):
             prefix_graph.input.append(entry)
             np_dtype, dims = spec
             seed = source_input_order.get(name, 0) + 1
-            feeds[name] = _deterministic_input_array(np_dtype, dims, seed)
+            feeds[name] = _deterministic_input_array(
+                np_dtype, dims, seed, name=name, reference_inputs=reference_inputs
+            )
         for name in missing:
             out_info = inferred.get(name) or infos.get(name)
             entry = onnx.ValueInfoProto(name=name)

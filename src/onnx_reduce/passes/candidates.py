@@ -49,6 +49,53 @@ def rewrite_candidates(model, kind):
 
 
 _MAX_RESHAPE_ALIAS_CANDIDATES = 16
+_SINGLE_DATA_INPUT_OPS = frozenset(
+    {
+        "Clip",
+        "ConstantOfShape",
+        "Expand",
+        "Gather",
+        "GatherElements",
+        "GatherND",
+        "Pad",
+        "ReduceL1",
+        "ReduceL2",
+        "ReduceLogSum",
+        "ReduceLogSumExp",
+        "ReduceMax",
+        "ReduceMean",
+        "ReduceMin",
+        "ReduceProd",
+        "ReduceSum",
+        "ReduceSumSquare",
+        "Reshape",
+        "Resize",
+        "Slice",
+        "Squeeze",
+        "Tile",
+        "Unsqueeze",
+    }
+)
+
+
+def reshape_alias_candidates(proto, *, graph=None, limit=_MAX_RESHAPE_ALIAS_CANDIDATES):
+    """Yield bounded input/constant alias Reshape folding candidates."""
+    if graph is None:
+        graph = proto.graph
+    functions = function_keys(proto)
+    emitted = 0
+    for index, node in enumerate(graph.node):
+        if emitted >= limit:
+            return
+        if (
+            node.domain in {"", "ai.onnx"}
+            and node.op_type == "Reshape"
+            and len(node.output) == 1
+            and node.output[0]
+            and reshape_alias_target(proto, graph, index, functions=functions) is not None
+        ):
+            emitted += 1
+            yield Candidate((BypassNode(index, 0, redeclare_shape=True), CleanupGraph()))
 
 
 def _node_candidates_for_graph(
@@ -66,7 +113,10 @@ def _node_candidates_for_graph(
             ):
                 alias_emitted += 1
                 yield Candidate((BypassNode(index, 0, redeclare_shape=True), CleanupGraph()))
+            single_data = node.domain in {"", "ai.onnx"} and node.op_type in _SINGLE_DATA_INPUT_OPS
             for input_index, name in enumerate(node.input):
+                if single_data and input_index > 0:
+                    break
                 if name and name != node.output[0]:
                     yield Candidate((BypassNode(index, input_index),))
         elif kind == "attributes":
