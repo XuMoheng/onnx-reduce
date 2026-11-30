@@ -10,9 +10,11 @@ from onnx_reduce.passes.groups import contiguous_partitions, is_coarse, partitio
 
 class ExtractNodesPass:
     name = "extract_nodes"
+    _max_chain_cuts = 6
+    _max_freeze_candidates = 8
 
     @staticmethod
-    def _groups(nodes):
+    def _groups(nodes, *, graph_outputs=(), weights=()):
         count = len(nodes)
         families = defaultdict(list)
         for index, node in enumerate(nodes):
@@ -129,6 +131,60 @@ class ExtractNodesPass:
                 if 2 < len(causal) < count:
                     yield causal
 
+        def _dependency_chain_groups():
+            if count < 6:
+                return
+            has_branch = len(graph_outputs) > 1 or any(
+                sum(1 for name in node.input if name and name not in weights) >= 2 for node in nodes
+            )
+            if not has_branch:
+                return
+            anchors = []
+            for out in graph_outputs:
+                idx = producers_map.get(out)
+                if idx is not None and idx not in anchors:
+                    anchors.append(idx)
+            if len(anchors) < 4:
+                for idx in range(count - 1, -1, -1):
+                    if idx in anchors:
+                        continue
+                    live_inps = [name for name in nodes[idx].input if name and name not in weights]
+                    if len(live_inps) >= 2:
+                        anchors.append(idx)
+                        if len(anchors) >= 4:
+                            break
+            emitted = 0
+            for anchor in anchors[:4]:
+                order = []
+                visited = {anchor}
+                queue = deque([anchor])
+                while queue:
+                    cur = queue.popleft()
+                    order.append(cur)
+                    for name in nodes[cur].input:
+                        if not name or name in weights:
+                            continue
+                        src = producers_map.get(name)
+                        if src is not None and src not in visited:
+                            visited.add(src)
+                            queue.append(src)
+                if len(order) < 3:
+                    continue
+                cuts = []
+                if len(order) < count:
+                    cuts.append(len(order))
+                depth = len(order) // 2
+                while depth >= 2 and len(cuts) < 3:
+                    cuts.append(depth)
+                    depth //= 2
+                for k in cuts:
+                    if emitted >= ExtractNodesPass._max_chain_cuts:
+                        return
+                    group = tuple(sorted(order[:k]))
+                    if 1 < len(group) < count:
+                        emitted += 1
+                        yield group
+
         def _partitions():
             sizes = partition_sizes(count)
             if not sizes:
@@ -142,6 +198,7 @@ class ExtractNodesPass:
             for size in sizes[1:]:
                 yield tuple(range(size, count))
                 yield tuple(range(0, count - size))
+            yield from _dependency_chain_groups()
             yield from _cone_and_pair_groups()
             min_size = max(2, count // 4) if count > 80 else 1
             for size in sizes[1:]:
@@ -177,9 +234,11 @@ class ExtractNodesPass:
         regions = 0
         half = max(1, len(graph.node) // 2)
         region_quantum = (len(graph.node) + half - 1) // half
-        graph_outputs = {v.name for v in graph.output}
+        source_inputs = {v.name for v in graph.input if v.name}
+        ordered_outputs = tuple(v.name for v in graph.output if v.name)
+        graph_outputs = set(ordered_outputs)
         live_indices = set()
-        pending_live = list(graph_outputs)
+        pending_live = list(ordered_outputs)
         seen_live = set(pending_live)
         while pending_live:
             name = pending_live.pop()
@@ -190,7 +249,10 @@ class ExtractNodesPass:
                     if inp and inp not in seen_live:
                         seen_live.add(inp)
                         pending_live.append(inp)
-        for group, priority in self._groups(graph.node):
+        frozen_seen: set[tuple[int, ...]] = set()
+        for group, priority in self._groups(
+            graph.node, graph_outputs=ordered_outputs, weights=weights
+        ):
             selected = set(group)
             materialize = any(
                 name not in weights
@@ -203,6 +265,47 @@ class ExtractNodesPass:
             if materialize:
                 yield Candidate((ExtractNodes(group, materialize_shapes=True),))
             yield Candidate((ExtractNodes(group),))
+            if (
+                len(frozen_seen) < self._max_freeze_candidates
+                and len(graph.node) >= 4
+                and 2 <= len(group) <= len(graph.node) - 2
+                and source_inputs
+                and any(out in graph_outputs for i in group for out in graph.node[i].output)
+            ):
+                # Snap to nodes live-reachable from original graph inputs so the cut
+                # lands on the clean live/frozen seam and satisfies P5 by construction.
+                live_vals = set(source_inputs)
+                live_group = []
+                for idx in group:
+                    node = graph.node[idx]
+                    if any(inp in live_vals for inp in node.input if inp):
+                        live_group.append(idx)
+                        live_vals.update(out for out in node.output if out)
+                frozen_group = tuple(live_group)
+                if (
+                    2 <= len(frozen_group) <= len(graph.node) - 2
+                    and frozen_group not in frozen_seen
+                    and any(
+                        out in graph_outputs for i in frozen_group for out in graph.node[i].output
+                    )
+                ):
+                    group_produced = {
+                        out for i in frozen_group for out in graph.node[i].output if out
+                    }
+                    group_ext = {
+                        inp
+                        for i in frozen_group
+                        for inp in graph.node[i].input
+                        if inp and inp not in group_produced and inp not in weights
+                    }
+                    if any(name in source_inputs for name in group_ext) and any(
+                        name in producers
+                        and name not in source_inputs
+                        and graph.node[producers[name]].op_type != "Constant"
+                        for name in group_ext
+                    ):
+                        frozen_seen.add(frozen_group)
+                        pending.append(ExtractNodes(frozen_group, freeze_boundary=True))
             variants = [None]
             if len(group) == 1:
                 node = graph.node[group[0]]

@@ -17,7 +17,12 @@ from onnx_reduce.edits import (
 )
 from onnx_reduce.model.operations.graphs import walk_graphs
 from onnx_reduce.model.operations.local_tensors import plan
-from onnx_reduce.model.operations.rewrites import function_keys, opset_versions, optional_attributes
+from onnx_reduce.model.operations.rewrites import (
+    function_keys,
+    opset_versions,
+    optional_attributes,
+    reshape_alias_target,
+)
 from onnx_reduce.model.operations.tensors import tensors
 from onnx_reduce.passes.groups import deletion_groups
 
@@ -43,9 +48,24 @@ def rewrite_candidates(model, kind):
         yield from node_candidates(proto, kind)
 
 
-def _node_candidates_for_graph(proto, graph, kind, *, versions=None, functions=None):
+_MAX_RESHAPE_ALIAS_CANDIDATES = 16
+
+
+def _node_candidates_for_graph(
+    proto, graph, kind, *, versions=None, functions=None, allow_reshape_alias=False
+):
+    alias_emitted = 0
     for index, node in enumerate(graph.node):
         if kind == "bypass" and len(node.output) == 1 and node.output[0]:
+            if (
+                allow_reshape_alias
+                and alias_emitted < _MAX_RESHAPE_ALIAS_CANDIDATES
+                and node.domain in {"", "ai.onnx"}
+                and node.op_type == "Reshape"
+                and reshape_alias_target(proto, graph, index, functions=functions) is not None
+            ):
+                alias_emitted += 1
+                yield Candidate((BypassNode(index, 0, redeclare_shape=True), CleanupGraph()))
             for input_index, name in enumerate(node.input):
                 if name and name != node.output[0]:
                     yield Candidate((BypassNode(index, input_index),))
@@ -268,9 +288,14 @@ def attribute_batch_candidates(proto, *, edits=None):
 
 def node_candidates(proto, kind):
     versions = opset_versions(proto) if kind == "attributes" else None
-    functions = function_keys(proto) if kind == "attributes" else None
+    functions = function_keys(proto)
     yield from _node_candidates_for_graph(
-        proto, proto.graph, kind, versions=versions, functions=functions
+        proto,
+        proto.graph,
+        kind,
+        versions=versions,
+        functions=functions,
+        allow_reshape_alias=(kind == "bypass"),
     )
 
 

@@ -6,9 +6,13 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
+from onnx_reduce.model.queries import node_proto_inputs
 from onnx_reduce.types import EditApplicationError
 
 _MAX_PROMOTED_CONSTANT_ELEMENTS = 64
+_MAX_FROZEN_BOUNDARY_BYTES = 16 * 1024 * 1024
+_MAX_REF_EVAL_NODES = 128
+_MAX_REF_EVAL_ELEMENTS = 262_144
 _PROMOTABLE_NP_DTYPES = {
     onnx.TensorProto.FLOAT: np.float32,
     onnx.TensorProto.FLOAT16: np.float16,
@@ -47,7 +51,7 @@ def _shape_input_names(node):
     return ()
 
 
-def _small_concrete_spec(info: onnx.ValueInfoProto | None):
+def _concrete_spec(info: onnx.ValueInfoProto | None, *, max_elements: int | None = None):
     if info is None or not info.HasField("type") or not info.type.HasField("tensor_type"):
         return None
     tensor = info.type.tensor_type
@@ -59,9 +63,186 @@ def _small_concrete_spec(info: onnx.ValueInfoProto | None):
         if not dim.HasField("dim_value") or dim.dim_value < 0:
             return None
         dims.append(dim.dim_value)
-    if math.prod(dims) > _MAX_PROMOTED_CONSTANT_ELEMENTS:
+    if max_elements is not None and math.prod(dims) > max_elements:
         return None
     return np_dtype, tuple(dims)
+
+
+def _small_concrete_spec(info: onnx.ValueInfoProto | None):
+    return _concrete_spec(info, max_elements=_MAX_PROMOTED_CONSTANT_ELEMENTS)
+
+
+def _has_constant_only_retained_op(source_graph, retained_nodes, live_source_inputs):
+    """P5 guard: reject boundary freezes that turn a live-fed retained node constant-only."""
+    source_live = {v.name for v in source_graph.input if v.name}
+    for node in source_graph.node:
+        if any(name in source_live for name in node_proto_inputs(node) if name):
+            source_live.update(out for out in node.output if out)
+    live_values = set(live_source_inputs)
+    for node in retained_nodes:
+        inps = tuple(name for name in node_proto_inputs(node) if name)
+        if inps and any(name in source_live for name in inps):
+            if not any(name in live_values for name in inps):
+                return True
+            live_values.update(out for out in node.output if out)
+    return False
+
+
+def _deterministic_input_array(np_dtype, dims, seed):
+    rng = np.random.default_rng(seed)
+    if np.issubdtype(np_dtype, np.floating):
+        return (rng.standard_normal(dims) * 0.5).astype(np_dtype)
+    if np_dtype is np.bool_:
+        return rng.integers(0, 2, size=dims, dtype=np.bool_)
+    return np.zeros(dims, dtype=np_dtype)
+
+
+def _freeze_boundary_tensors(model, freeze_names, infos, inferred):
+    """Evaluate upstream ancestor cone once per model version and cache frozen initializers."""
+    source = model._snapshot
+    view = model._extraction_view
+    cache = model.__dict__.setdefault("_frozen_boundary_cache", {})
+    for name in freeze_names:
+        if name in cache and cache[name] is None:
+            raise EditApplicationError("boundary tensor could not be evaluated for freezing")
+    missing = [name for name in freeze_names if name not in cache]
+    if missing:
+        known_bytes = 0
+        known_elements = 0
+        for name in missing:
+            spec = _concrete_spec(inferred.get(name)) or _concrete_spec(infos.get(name))
+            if spec is not None:
+                np_dtype, dims = spec
+                elems = math.prod(dims)
+                known_elements += elems
+                known_bytes += elems * np.dtype(np_dtype).itemsize
+        if known_bytes > _MAX_FROZEN_BOUNDARY_BYTES:
+            for name in missing:
+                cache[name] = None
+            raise EditApplicationError("boundary tensors exceed frozen byte limit")
+
+        ancestor_set: set[int] = set()
+        stack = list(missing)
+        while stack:
+            value_name = stack.pop()
+            link = view.links.get(value_name)
+            if link is None or link.producer is None or link.producer in ancestor_set:
+                continue
+            ancestor_set.add(link.producer)
+            stack.extend(view.dependencies[link.producer])
+        ancestor_indices = tuple(sorted(ancestor_set))
+        functions = {(f.domain, f.name) for f in source.functions}
+        if not ancestor_indices or any(
+            source.graph.node[i].domain not in {"", "ai.onnx"}
+            or (source.graph.node[i].domain, source.graph.node[i].op_type) in functions
+            or any(
+                a.type in {onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS}
+                for a in source.graph.node[i].attribute
+            )
+            for i in ancestor_indices
+        ):
+            for name in missing:
+                cache[name] = None
+            raise EditApplicationError("upstream cone is not supported for boundary freezing")
+
+        prefix_nodes = [source.graph.node[i] for i in ancestor_indices]
+        prefix_produced = {n for node in prefix_nodes for n in node.output if n}
+        prefix_needed = dict.fromkeys(
+            n for i in ancestor_indices for n in view.dependencies[i] if n
+        )
+        prefix_external = {n for n in prefix_needed if n not in prefix_produced}
+        prefix_graph = _copy_except(
+            source.graph,
+            {
+                "node",
+                "input",
+                "output",
+                "value_info",
+                "initializer",
+                "sparse_initializer",
+                "quantization_annotation",
+            },
+        )
+        prefix_graph.node.extend(prefix_nodes)
+        prefix_inputs = []
+        for name in prefix_needed:
+            if name not in prefix_external:
+                continue
+            if name in view.weights:
+                tensor = prefix_graph.initializer.add()
+                tensor.CopyFrom(view.weights[name])
+                tensor.name = name
+            elif name in view.sparse_weights:
+                prefix_graph.sparse_initializer.append(view.sparse_weights[name])
+            else:
+                prefix_inputs.append(name)
+
+        source_input_order = {v.name: idx for idx, v in enumerate(source.graph.input) if v.name}
+        feeds = {}
+        for name in prefix_inputs:
+            info = view.infos.get(name)
+            spec = _concrete_spec(info)
+            if spec is None:
+                for item in missing:
+                    cache[item] = None
+                raise EditApplicationError("boundary freeze requires concrete static graph inputs")
+            entry = onnx.ValueInfoProto(name=name)
+            entry.type.CopyFrom(info.type)
+            prefix_graph.input.append(entry)
+            np_dtype, dims = spec
+            seed = source_input_order.get(name, 0) + 1
+            feeds[name] = _deterministic_input_array(np_dtype, dims, seed)
+        for name in missing:
+            out_info = inferred.get(name) or infos.get(name)
+            entry = onnx.ValueInfoProto(name=name)
+            if out_info is not None and out_info.HasField("type"):
+                entry.type.CopyFrom(out_info.type)
+            prefix_graph.output.append(entry)
+
+        prefix_proto = _copy_except(source, {"graph"})
+        prefix_proto.graph.CopyFrom(prefix_graph)
+        try:
+            try:
+                import onnxruntime as ort
+            except ImportError:
+                ort = None
+
+            if ort is not None:
+                sess_opts = ort.SessionOptions()
+                sess_opts.log_severity_level = 4
+                session = ort.InferenceSession(
+                    prefix_proto.SerializeToString(),
+                    sess_options=sess_opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                arrays = session.run(missing, feeds)
+            else:
+                if (
+                    len(prefix_nodes) > _MAX_REF_EVAL_NODES
+                    or sum(arr.size for arr in feeds.values()) > _MAX_REF_EVAL_ELEMENTS
+                    or known_elements > _MAX_REF_EVAL_ELEMENTS
+                ):
+                    raise EditApplicationError("upstream cone exceeds reference evaluator limits")
+                from onnx.reference import ReferenceEvaluator
+
+                arrays = ReferenceEvaluator(prefix_proto).run(missing, feeds)
+
+            for name, value in zip(missing, arrays, strict=True):
+                if not isinstance(value, np.ndarray) or value.nbytes > _MAX_FROZEN_BOUNDARY_BYTES:
+                    raise EditApplicationError("evaluated boundary tensor is invalid or too large")
+                arr = np.ascontiguousarray(value)
+                cache[name] = (numpy_helper.from_array(arr, name), arr.nbytes)
+        except Exception as exc:
+            for name in missing:
+                cache[name] = None
+            if isinstance(exc, EditApplicationError):
+                raise
+            raise EditApplicationError(f"boundary freeze evaluation failed: {exc}") from exc
+
+    total_bytes = sum(cache[name][1] for name in freeze_names)
+    if total_bytes > _MAX_FROZEN_BOUNDARY_BYTES:
+        raise EditApplicationError("frozen boundary tensors exceed byte limit")
+    return {name: cache[name][0] for name in freeze_names}
 
 
 def _copy_except(message, excluded):
@@ -287,6 +468,8 @@ def extract_nodes(model, edit):
         else:
             missing.append(name)
     inferred = model._infer_value_infos(missing) if missing else {}
+    if edit.promote_constants and edit.freeze_boundary:
+        raise EditApplicationError("freeze_boundary cannot be combined with promote_constants")
     promoted_constants: dict[str, onnx.TensorProto] = {}
     if edit.promote_constants:
         for name in input_names:
@@ -305,6 +488,21 @@ def extract_nodes(model, edit):
         for tensor in promoted_constants.values():
             graph.initializer.append(tensor)
         input_names = [name for name in input_names if name not in promoted_constants]
+    elif edit.freeze_boundary:
+        source_inputs = {v.name for v in source.graph.input if v.name}
+        live_source_inputs = [name for name in input_names if name in source_inputs]
+        freeze_names = [name for name in input_names if name not in source_inputs]
+        if not freeze_names:
+            raise EditApplicationError("fragment has no upstream boundary tensors to freeze")
+        if source_inputs and not live_source_inputs:
+            raise EditApplicationError("boundary freeze requires at least one live graph input")
+        if _has_constant_only_retained_op(source.graph, nodes, live_source_inputs):
+            raise EditApplicationError("boundary freeze would make retained operator constant-only")
+        frozen = _freeze_boundary_tensors(model, freeze_names, infos, inferred)
+        for tensor in frozen.values():
+            entry = graph.initializer.add()
+            entry.CopyFrom(tensor)
+        input_names = live_source_inputs
     for names, destination in ((input_names, graph.input), (outputs, graph.output)):
         for name in names:
             source_info = infos.get(name)

@@ -25,6 +25,7 @@ class ExtractNodes:
     preserve_interface: bool = False
     materialize_shapes: bool = False
     promote_constants: bool = False
+    freeze_boundary: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class BypassNode:
     index: int
     input_index: int
     graph_path: tuple[tuple[int, str, int], ...] = ()
+    redeclare_shape: bool = False
 
 
 @dataclass(frozen=True)
