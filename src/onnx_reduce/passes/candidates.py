@@ -312,6 +312,21 @@ def bypass_batch_candidates(proto, *, sites=None, graph=None, graph_path=()):
         seen.add(chunk)
         emitted_groups += 1
         yield _emit_batch(chunk)
+        if emitted_groups == 3 and len(sites) >= 16 and not graph_path:
+            # Contiguous cuts can all hit a distributed multi-node trigger.
+            # After the full batch and first halves, try at most four frequent
+            # operator families as noncontiguous batches. Reuse compatible
+            # sites; no inference or model edits belong in candidate generation.
+            counts = Counter((nodes[i].domain, nodes[i].op_type) for i, _ in sites)
+            for family, count in counts.most_common(4):
+                if not max(4, len(sites) // 4) <= count < len(sites):
+                    continue
+                grouped = tuple(
+                    (i, inp) for i, inp in sites if (nodes[i].domain, nodes[i].op_type) == family
+                )
+                if grouped not in seen:
+                    seen.add(grouped)
+                    yield _emit_batch(grouped)
         if not strided_emitted and emitted_groups >= 3 and len(sites) >= 16:
             strided_emitted = True
             for stride in (5, 3, 2):
